@@ -1,0 +1,19 @@
+# Secretos: viven cifrados en el servidor central, nunca aquí (docs/SPEC.md, «Seguridad»)
+.env
+.env.*
+!.env.example
+.secrets/
+secrets.yaml
+*.pem
+*.key
+*.age
+
+# Entornos y cachés
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+
+# Sistema y editores
+.DS_Store
+*.log
