@@ -1,4 +1,4 @@
-# Secretos: viven cifrados en el servidor central, nunca aquí (docs/SPEC.md, «Seguridad»)
+# Secrets: they live encrypted on the central server, never here (docs/SPEC.md, "Security")
 .env
 .env.*
 !.env.example
@@ -8,12 +8,12 @@ secrets.yaml
 *.key
 *.age
 
-# Entornos y cachés
+# Environments and caches
 .venv/
 __pycache__/
 *.pyc
 node_modules/
 
-# Sistema y editores
+# System and editors
 .DS_Store
 *.log

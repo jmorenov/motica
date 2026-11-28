@@ -1,350 +1,360 @@
-# Motica — spec inicial
+# Motica — initial spec
 
-Estado: **borrador para revisar**. Fecha: 2026-11-28.
+Status: **draft for review**. Date: 2026-11-28.
 
-Recoge lo acordado al analizar `ier-homelab` y `motica-web` y decidir sobre qué base construir el
-producto. Lo que aquí figura como decisión está tomado; lo que está por validar o por decidir va en
-[Riesgos](#riesgos-y-supuestos-por-validar) y en [Preguntas abiertas](#preguntas-abiertas).
+This document records what was agreed while analysing `ier-homelab` and `motica-web` and deciding
+what to build the product on. Anything listed as a decision is taken; anything still to validate or
+decide is under [Risks](#risks-and-assumptions-to-validate) and [Open questions](#open-questions).
 
-## Qué construimos
+## What we build
 
-Un Home Assistant adaptado a cada cliente, en un mini PC que se instala en su casa. La base es
-común a todos; cada casa añade sus estancias, dispositivos, escenas y parámetros.
+A Home Assistant tailored to each customer, on a mini PC installed in their home. The base is
+common to all; each home adds its rooms, devices, scenes and parameters.
 
-Cuatro requisitos mandan sobre todo lo demás:
+Four requirements rule over everything else:
 
-1. **Instalar y reinstalar con un botón.** Poner en marcha un servidor nuevo, o rehacer uno que ha
-   muerto, no puede exigir pasos manuales ni conocimiento de la casa.
-2. **Home Assistant directo en el servidor, sin Docker.**
-3. **Acceso remoto y monitorización.** Entramos al servidor y al Home Assistant de cada casa desde
-   fuera, y sabemos cómo está cada una sin que nos llame el cliente.
-4. **Lo propio de cada cliente vive en la nube.** Con la base y lo guardado en la nube se
-   reconstruye la casa entera.
+1. **One-button install and reinstall.** Bringing up a new server, or rebuilding one that died,
+   must not require manual steps or knowledge of that home.
+2. **Home Assistant directly on the server, without Docker.**
+3. **Remote access and monitoring.** We reach the server and the Home Assistant of every home from
+   outside, and we know how each one is doing without the customer calling us.
+4. **Each customer's specifics live in the cloud.** The base plus what is stored in the cloud
+   rebuilds the whole home.
 
-Y un principio heredado del homelab que no se negocia: **la casa funciona sola**. Si se cae
-Internet o nuestro servidor central, las luces, el clima y los avisos locales siguen igual. Lo
-remoto es para nosotros y para la comodidad del cliente, nunca una dependencia.
+And one principle inherited from the homelab that is not negotiable: **the home works on its own**.
+If the Internet or our central server goes down, lights, climate and local notifications keep
+working. Remote features are for us and for the customer's convenience, never a dependency.
 
-## Punto de partida
+## Starting point
 
 ### `ier-homelab`
 
-La casa de Ignacio en producción y, dentro de `clientes/`, la definición del producto.
+Ignacio's home in production and, inside `clientes/`, the definition of the product.
 
-- Domótica en Docker Compose (22 imágenes): Home Assistant, Node-RED, Zigbee2MQTT, Mosquitto,
-  Traefik, Pi-hole, Grafana y VictoriaMetrics, más servicios nativos del host.
-- 799 ficheros: 81.600 líneas de Markdown y 27.700 de Python. 1.527 commits en diez semanas, el
-  55 % de documentación. Lo opera un agente (OpenCode) con guardarraíles en código.
-- 484 tests unitarios que pasan (2 fallan fuera de Linux por leer `/proc`). Sin CI.
-- El vault `clientes/` contiene el catálogo: 57 dispositivos, 16 escenarios, 5 complementos,
-  10 notificaciones y 11 dominios, con fiabilidad medida en uso real.
-- Limitaciones para replicarlo: el dominio y la IP del servidor están escritos a mano en unos
-  20 ficheros, 13 imágenes van con `latest` o `stable`, y la lógica de la casa vive repartida entre
-  automatizaciones de Home Assistant y flujos de Node-RED.
+- Home automation on Docker Compose (22 images): Home Assistant, Node-RED, Zigbee2MQTT, Mosquitto,
+  Traefik, Pi-hole, Grafana and VictoriaMetrics, plus native services on the host.
+- 799 files: 81,600 lines of Markdown and 27,700 of Python. 1,527 commits in ten weeks, 55 % of
+  them documentation. It is operated by an agent (OpenCode) with guardrails enforced in code.
+- 484 unit tests that pass (2 fail outside Linux because they read `/proc`). No CI.
+- The `clientes/` vault holds the catalog: 57 devices, 16 scenarios, 5 add-ons, 10 notifications
+  and 11 domains, with reliability measured in real use.
+- What blocks replicating it: the domain and the server IP are hard-coded in about 20 files,
+  13 images run on `latest` or `stable`, and the home's logic is split between Home Assistant
+  automations and Node-RED flows.
 
 ### `motica-web`
 
-El escaparate privado: catálogo y configurador de plano por cliente.
+The private showcase: catalog and floor-plan configurator per customer.
 
-- Astro + React en Cloudflare Pages, con Functions, D1 y Access. 98 ficheros.
-- La API valida bien la identidad y la autorización por cliente y rol.
-- Sin tests ni lint; el configurador ocupa unas 6.000 líneas en tres ficheros.
-- Su contenido se genera desde el vault con `catalogo-web.py`. Hoy coincide byte a byte, pero la
-  puerta `sync:check` no compara de verdad y el exportador no tiene tests.
+- Astro + React on Cloudflare Pages, with Functions, D1 and Access. 98 files.
+- The API validates identity and per-customer, per-role authorization properly.
+- No tests or lint; the configurator takes about 6,000 lines in three files.
+- Its content is generated from the vault by `catalogo-web.py`. Today it matches byte for byte, but
+  the `sync:check` gate does not actually compare and the exporter has no tests.
 
-### Qué se reutiliza y qué no
+### What is reused and what is not
 
-| Se reutiliza | De dónde |
+| Reused | From |
 |---|---|
-| El catálogo como definición del producto: escenarios, dispositivos, fiabilidad | `clientes/catalogo/` |
-| Los ids estables (nombre de fichero) como clave entre catálogo, web y casa | contrato de `motica-web` |
-| Zigbee2MQTT + Mosquitto y los dispositivos ya probados con ellos | `ha/zigbee2mqtt/` |
-| Principios de diseño: la entidad es la fuente de verdad, un aviso cumple lo que promete, las redes de seguridad viven en Home Assistant | `AGENTS.md` del homelab |
-| Estándares y linter de automatizaciones | `lint-ha.py`, skill `ha-automatizaciones` |
-| Copias cifradas con restic y su procedimiento de restauración | `host/copias/` |
-| Alertas, paneles y formato de avisos | `victoriametrics/`, `grafana/`, `host/notificador/` |
-| Comprobaciones de salud del servidor | `host/deckard-salud/`, `host/latido/` |
-| Hook contra secretos en commits | `.githooks/pre-commit` |
-| Configuraciones por cliente y modelo de roles | `motica-web` |
+| The catalog as the product definition: scenarios, devices, reliability | `clientes/catalogo/` |
+| Stable ids (file name) as the key across catalog, web and home | `motica-web` contract |
+| Zigbee2MQTT + Mosquitto and the devices already proven with them | `ha/zigbee2mqtt/` |
+| Design principles: the entity is the source of truth, a notification delivers what it promises, safety nets live in Home Assistant | homelab `AGENTS.md` |
+| Automation standards and linter | `lint-ha.py`, `ha-automatizaciones` skill |
+| Encrypted backups with restic and their restore procedure | `host/copias/` |
+| Alerts, dashboards and notification format | `victoriametrics/`, `grafana/`, `host/notificador/` |
+| Server health checks | `host/deckard-salud/`, `host/latido/` |
+| Commit hook against secrets | `.githooks/pre-commit` |
+| Per-customer configurations and role model | `motica-web` |
 
-| No se reutiliza | Por qué |
+| Not reused | Why |
 |---|---|
-| Docker Compose, Traefik, Pi-hole | Requisito 2 y simplicidad por casa |
-| cloudflared y Tailscale | No queremos depender de un proveedor para entrar en las casas |
-| Flujos de Node-RED | Difíciles de parametrizar por cliente; su lógica se porta a Home Assistant |
-| Flujo de trabajo con OpenCode y Viciomapp | Ligado al servidor de una persona |
-| Valores fijos de dominio, IP y nombres | Cada casa los recibe de su manifiesto |
+| Docker Compose, Traefik, Pi-hole | Requirement 2 and simplicity per home |
+| cloudflared and Tailscale | We do not want to depend on a provider to reach the homes |
+| Node-RED flows | Hard to parameterize per customer; their logic is ported to Home Assistant |
+| The OpenCode and Viciomapp workflow | Tied to one person's server |
+| Hard-coded domain, IP and names | Each home gets them from its manifest |
 
-## Decisiones
+## Decisions
 
-| Tema | Decisión | Descartado |
+| Topic | Decision | Discarded |
 |---|---|---|
-| Sistema del mini PC | Debian estable | Home Assistant OS (usa contenedores por dentro) |
-| Home Assistant | Core en un entorno Python, como servicio de systemd | Container; Supervised |
-| Actualizaciones | Las gestionamos nosotros: versión fijada en el repo, cambio con vuelta atrás | El botón «Actualizar» de Home Assistant, que esta instalación no tiene |
-| Zigbee | Zigbee2MQTT + Mosquitto, nativos | ZHA (obligaría a revalidar el catálogo) |
-| Automatizaciones | Solo Home Assistant: paquetes YAML y plantillas | Node-RED |
-| Acceso remoto | WireGuard hacia un servidor central nuestro; Caddy publica la URL de cada casa | Tailscale, Cloudflare Tunnel, Headscale, NetBird, Pangolin |
-| Monitorización | Central, con métricas: VictoriaMetrics + Grafana + alertas | Solo latido; servicio externo |
-| Lo propio del cliente | Base de datos en el servidor central con historial de versiones, más copias cifradas del estado | Un repo por cliente; solo copias |
-| Base compartida | En este repo, con versiones | — |
+| Mini PC operating system | Debian stable | Home Assistant OS (uses containers internally) |
+| Home Assistant | Core in a Python environment, as a systemd service | Container; Supervised |
+| Updates | Managed by us: version pinned in the repo, switch with rollback | Home Assistant's "Update" button, which this installation does not have |
+| Zigbee | Zigbee2MQTT + Mosquitto, native | ZHA (would force revalidating the catalog) |
+| Automations | Home Assistant only: YAML packages and blueprints | Node-RED |
+| Remote access | WireGuard to a central server of ours; Caddy publishes each home's URL | Tailscale, Cloudflare Tunnel, Headscale, NetBird, Pangolin |
+| Monitoring | Central, with metrics: VictoriaMetrics + Grafana + alerts | Heartbeat only; external service |
+| Customer specifics | Database on the central server with version history, plus encrypted backups of the state | One repo per customer; backups only |
+| Shared base | In this repo, versioned | — |
+| Language | Everything in English (`AGENTS.md`) | — |
 
-Dos de estas decisiones tienen un coste que conviene tener presente:
+Two of these decisions carry a cost worth keeping in mind:
 
-- **Home Assistant Core ya no tiene soporte oficial.** El proyecto retiró en 2025 las instalaciones
-  Core y Supervised y hoy solo mantiene Home Assistant OS y Container. El paquete se sigue
-  publicando y se sigue pudiendo actualizar, pero quien lo mantiene en nuestras casas somos
-  nosotros. No hay complementos: todo lo que acompaña a Home Assistant lo instalamos nativo.
-- **«Sin depender de terceros» exige un servidor nuestro.** El software es libre; el punto de
-  encuentro en Internet es un servidor alquilado (unos 5 €/mes al empezar). Aloja a la vez el
-  acceso remoto, la monitorización, la base de datos y las copias.
+- **Home Assistant Core is no longer officially supported.** The project retired the Core and
+  Supervised installation methods in 2025 and today only maintains Home Assistant OS and Container.
+  The package is still published and can still be updated, but we are the ones maintaining it in
+  our homes. There are no add-ons: everything that runs next to Home Assistant is installed
+  natively.
+- **"Not depending on third parties" requires a server of ours.** The software is free; the meeting
+  point on the Internet is a rented server (about 5 €/month to start). It hosts remote access,
+  monitoring, the database and the backups.
 
-## Arquitectura
+## Architecture
 
 ```mermaid
 flowchart LR
-  subgraph casa["Casa del cliente (mini PC, Debian)"]
+  subgraph home["Customer home (mini PC, Debian)"]
     ha["Home Assistant Core"]
     z2m["Zigbee2MQTT"]
     mq["Mosquitto"]
-    ag["Agente motica"]
-    met["Recogida de métricas"]
-    cop["Copias (restic)"]
+    ag["Motica agent"]
+    met["Metrics collection"]
+    bak["Backups (restic)"]
     z2m --- mq --- ha
   end
 
-  subgraph central["Servidor central (nuestro)"]
+  subgraph central["Central server (ours)"]
     wg["WireGuard"]
     caddy["Caddy (HTTPS)"]
-    api["API + base de datos"]
-    vm["VictoriaMetrics + alertas"]
+    api["API + database"]
+    vm["VictoriaMetrics + alerts"]
     graf["Grafana"]
-    alm["Almacén de copias"]
+    store["Backup storage"]
   end
 
-  repo["Repo motica: base + instalador"]
-  nosotros["Nosotros"]
-  cliente["Cliente, fuera de casa"]
-  movil["Cliente, en casa"]
+  repo["motica repo: base + installer"]
+  us["Us"]
+  away["Customer, away from home"]
+  local["Customer, at home"]
 
-  casa == "túnel WireGuard, lo abre la casa" ==> wg
+  home == "WireGuard tunnel, opened by the home" ==> wg
   ag --> api
   met --> vm
-  cop --> alm
+  bak --> store
   repo --> ag
-  nosotros --> wg
-  cliente --> caddy --> ha
-  movil -. "red local, sin Internet" .-> ha
+  us --> wg
+  away --> caddy --> ha
+  local -. "local network, no Internet" .-> ha
   vm --> graf
 ```
 
-Tres piezas:
+Three pieces:
 
-- **La casa.** Un mini PC x86 con Debian. Lleva Home Assistant, Zigbee2MQTT y Mosquitto como
-  servicios de systemd, más un agente pequeño que la mantiene al día, la recogida de métricas y las
-  copias. Solo abre conexiones hacia fuera: no hay que tocar el router del cliente.
-- **El servidor central.** Uno para todas las casas. Termina los túneles, publica las URL de los
-  clientes, guarda lo propio de cada casa, recibe métricas y copias, y avisa cuando algo va mal.
-- **Este repo.** La base compartida, el instalador de la casa y el del servidor central.
+- **The home.** An x86 mini PC running Debian. It carries Home Assistant, Zigbee2MQTT and Mosquitto
+  as systemd services, plus a small agent that keeps it up to date, metrics collection and backups.
+  It only opens outbound connections: the customer's router is never touched.
+- **The central server.** One for all homes. It terminates the tunnels, publishes the customers'
+  URLs, stores each home's specifics, receives metrics and backups, and alerts when something is
+  wrong.
+- **This repo.** The shared base, the home installer and the central server installer.
 
-## Instalar y reinstalar
+## Install and reinstall
 
-Instalar una casa nueva y rehacer una que ha muerto son **la misma operación**. La única diferencia
-es que en la segunda ya existe una copia que restaurar.
+Installing a new home and rebuilding one that died are **the same operation**. The only difference
+is that in the second case a backup already exists to restore.
 
-1. **Alta en el central.** Se crea el cliente: su manifiesto, su par de claves de WireGuard, su
-   clave de copias y un código de alta de un solo uso que caduca.
-2. **El botón.** En el mini PC se ejecuta un único comando con ese código. En una segunda fase será
-   un USB que instala Debian desatendido y lanza el comando solo.
-3. **Lo que hace el instalador**, sin preguntar nada:
-   1. Prepara el sistema: usuarios, SSH solo con clave, actualizaciones de seguridad automáticas.
-   2. Canjea el código de alta y recibe del central los secretos y el manifiesto de esa casa.
-   3. Levanta el túnel WireGuard. Desde aquí ya podemos entrar aunque algo falle después.
-   4. Instala Mosquitto, Zigbee2MQTT y Home Assistant en las versiones que fija el repo.
-   5. Genera la configuración: base compartida + manifiesto del cliente.
-   6. Si hay copia de esa casa, restaura el estado: emparejamientos Zigbee, usuarios, lo creado
-      desde la interfaz.
-   7. Activa métricas, copias y el agente, y comprueba que todo responde antes de dar el alta por
-      buena.
+1. **Enrollment on the central server.** The customer is created: its manifest, its WireGuard key
+   pair, its backup key and a single-use enrollment code that expires.
+2. **The button.** A single command is run on the mini PC with that code. In a second stage it
+   becomes a USB stick that installs Debian unattended and runs the command by itself.
+3. **What the installer does**, without asking anything:
+   1. Prepares the system: users, key-only SSH, automatic security updates.
+   2. Redeems the enrollment code and receives that home's secrets and manifest from the central
+      server.
+   3. Brings up the WireGuard tunnel. From here on we can get in even if something fails later.
+   4. Installs Mosquitto, Zigbee2MQTT and Home Assistant at the versions pinned in the repo.
+   5. Generates the configuration: shared base + customer manifest.
+   6. If a backup of that home exists, restores the state: Zigbee pairings, users, whatever was
+      created from the interface.
+   7. Enables metrics, backups and the agent, and checks that everything answers before the
+      enrollment is considered done.
 
-El instalador se puede volver a ejecutar sobre una casa ya instalada sin romper nada: converge al
-estado que toca. Eso es lo que hace segura la reinstalación y lo que usa el agente para actualizar.
+The installer can be run again on an already installed home without breaking anything: it
+converges to the intended state. That is what makes reinstalling safe and what the agent uses to
+update.
 
-Queda fuera de «un botón» lo físico: enchufar el coordinador Zigbee y, en una casa nueva, emparejar
-los dispositivos. En una reinstalación los emparejamientos vuelven con la copia.
+Physical work stays outside "one button": plugging in the Zigbee coordinator and, in a new home,
+pairing the devices. In a reinstall the pairings come back with the backup.
 
-## Actualizaciones
+## Updates
 
-- El repo fija la versión de cada pieza: Home Assistant, Python, Zigbee2MQTT, Node.js, Mosquitto.
-  Una versión del repo es un conjunto probado junto.
-- Cada versión de Home Assistant se instala en su propio entorno, al lado del anterior. Cambiar es
-  mover un enlace y reiniciar; volver atrás, lo mismo al revés.
-- Antes de actualizar se hace una copia. Después se comprueba que Home Assistant responde y que
-  Zigbee2MQTT está conectado. Si no, se vuelve atrás sola y avisa.
-- El despliegue va por anillos: primero una casa de pruebas nuestra, después el resto. El central
-  guarda qué versión le toca a cada casa y el agente de la casa la aplica.
-- El sistema operativo recibe solo los parches de seguridad de Debian, de forma automática.
+- The repo pins the version of every piece: Home Assistant, Python, Zigbee2MQTT, Node.js,
+  Mosquitto. A repo version is a set tested together.
+- Each Home Assistant version is installed in its own environment, next to the previous one.
+  Switching is moving a link and restarting; rolling back is the same in reverse.
+- A backup is taken before updating. Afterwards we check that Home Assistant answers and that
+  Zigbee2MQTT is connected. If not, it rolls back by itself and alerts.
+- Rollout goes in rings: first a test home of ours, then the rest. The central server stores which
+  version each home should run and the home's agent applies it.
+- The operating system receives only Debian security patches, automatically.
 
-## Acceso remoto
+## Remote access
 
-- **Nosotros.** Cada casa abre un túnel WireGuard hacia el central y lo mantiene vivo. Por él
-  entramos por SSH y a la web de Home Assistant. Las casas no se ven entre sí: el central no
-  encamina tráfico de una a otra.
-- **El cliente, fuera de casa.** Caddy publica `cliente.<dominio>` con HTTPS y reenvía a su Home
-  Assistant por el túnel. La identidad la pone Home Assistant, con segundo factor.
-- **El cliente, en casa.** Entra por la red local, directo al mini PC. No pasa por Internet.
-- **SSH.** Solo con clave, solo por el túnel y la red local, solo para quienes figuren en el repo.
+- **Us.** Each home opens a WireGuard tunnel to the central server and keeps it alive. Through it
+  we reach SSH and the Home Assistant web interface. Homes cannot see each other: the central
+  server does not route traffic between them.
+- **The customer, away from home.** Caddy publishes `customer.<domain>` over HTTPS and forwards to
+  their Home Assistant through the tunnel. Identity is handled by Home Assistant, with a second
+  factor.
+- **The customer, at home.** They connect over the local network, straight to the mini PC. Nothing
+  goes through the Internet.
+- **SSH.** Key only, only over the tunnel and the local network, only for people listed in the
+  repo.
 
-## Monitorización
+## Monitoring
 
-- Cada casa envía métricas al central por el túnel: salud del servidor (disco, memoria,
-  temperatura, servicios), salud de Home Assistant y de Zigbee (dispositivos caídos, pilas, última
-  copia, versión instalada). Si se queda sin conexión, las guarda y las manda al volver.
-- El central las almacena en VictoriaMetrics con la etiqueta del cliente y las enseña en Grafana,
-  con un panel de todas las casas y otro por casa.
-- Las alertas siguen el patrón del homelab: un título que se entiende solo, el detalle plegado, y
-  solo se avisa de lo que exige hacer algo. Una casa que deja de mandar datos es una alerta.
-- Al central lo vigila algo ajeno a él. Si no, su caída sería silenciosa.
+- Each home sends metrics to the central server through the tunnel: server health (disk, memory,
+  temperature, services), Home Assistant and Zigbee health (devices down, batteries, last backup,
+  installed version). If it loses connection, it buffers them and sends them when it is back.
+- The central server stores them in VictoriaMetrics labelled by customer and shows them in
+  Grafana, with one dashboard for all homes and one per home.
+- Alerts follow the homelab pattern: a title that explains itself, details folded away, and only
+  alert on what requires action. A home that stops sending data is an alert.
+- Something outside the central server watches it. Otherwise its own outage would be silent.
 
-Por defecto solo salen de la casa **métricas de salud**. El histórico de sensores (presencia,
-temperaturas, consumos) se queda en el Home Assistant local hasta decidir qué se sube y con qué
-permiso del cliente.
+By default only **health metrics** leave the home. Sensor history (presence, temperatures,
+consumption) stays in the local Home Assistant until we decide what is uploaded and with what
+consent from the customer.
 
-## Lo propio de cada cliente
+## Customer specifics
 
-Hay tres clases de datos y cada una vive en un sitio:
+There are three kinds of data and each lives in one place:
 
-| Qué | Dónde vive | Cómo vuelve en una reinstalación |
+| What | Where it lives | How it comes back in a reinstall |
 |---|---|---|
-| **Base compartida**: los escenarios del catálogo hechos automatización, plantillas, paneles, avisos | Este repo | El instalador la descarga |
-| **Manifiesto del cliente**: estancias, dispositivos y dónde están, escenarios activos y sus parámetros, personas, avisos | Base de datos del central, con historial | El instalador lo pide y genera la configuración |
-| **Estado**: emparejamientos Zigbee, usuarios y contraseñas, lo que el cliente crea desde la interfaz, histórico local | Copias cifradas | Se restaura la última copia |
+| **Shared base**: catalog scenarios turned into automations, blueprints, dashboards, notifications | This repo | The installer downloads it |
+| **Customer manifest**: rooms, devices and where they are, active scenarios and their parameters, people, notifications | Central server database, with history | The installer requests it and generates the configuration |
+| **State**: Zigbee pairings, users and passwords, whatever the customer creates from the interface, local history | Encrypted backups | The latest backup is restored |
 
-### El manifiesto
+### The manifest
 
-Un documento por casa que dice qué tiene y qué hace, con los ids del catálogo:
+One document per home stating what it has and what it does, using catalog ids:
 
 ```yaml
-cliente: ejemplo
-casa:
-  zona_horaria: Europe/Madrid
-estancias:
-  - id: salon
-    nombre: Salón
-dispositivos:
-  - modelo: hue-motion-sml003        # id del catálogo
-    nombre: Movimiento salón
-    estancia: salon
-escenarios:
-  - id: luz-por-presencia            # id del catálogo
-    estancia: salon
-    parametros:
-      apagar_tras_minutos: 5
+customer: example
+home:
+  timezone: Europe/Madrid
+  language: es
+rooms:
+  - id: living-room
+    name: Salón                      # customer-facing text, in the customer's language
+devices:
+  - model: hue-motion-sml003         # catalog id
+    name: Movimiento salón
+    room: living-room
+scenarios:
+  - id: luz-por-presencia            # catalog id
+    room: living-room
+    parameters:
+      turn_off_after_minutes: 5
 ```
 
-Cada cambio del manifiesto es una versión nueva en la base de datos: se sabe quién cambió qué y
-cuándo, y se puede volver a una anterior. Es el mismo dato que hoy guarda el configurador de
-`motica-web`, así que a medio plazo el configurador escribe el manifiesto y la casa lo aplica.
+Every change to the manifest is a new version in the database: we know who changed what and when,
+and can go back to a previous one. It is the same data the `motica-web` configurator stores today,
+so in the medium term the configurator writes the manifest and the home applies it.
 
-### Por qué la base va aparte
+### Why the base is kept apart
 
-Si cada casa existiera solo como su copia, arreglar un escenario obligaría a repetir el arreglo a
-mano en cada una, y al cabo de un año habría tantas versiones como clientes. Con la base en el repo,
-un arreglo se hace una vez y llega a todas.
+If each home existed only as its own backup, fixing a scenario would mean repeating the fix by hand
+in every home, and after a year there would be as many versions as customers. With the base in the
+repo, a fix is made once and reaches all of them.
 
-### Lo generado y lo del cliente no se pisan
+### Generated and customer-made configuration do not collide
 
-La configuración que genera el instalador va en una carpeta propia que se reescribe en cada
-despliegue. Lo que el cliente o nosotros creamos desde la interfaz de Home Assistant va en otra que
-el instalador nunca toca y que viaja en las copias.
+The configuration the installer generates goes in its own folder, rewritten on every deployment.
+Whatever the customer or we create from the Home Assistant interface goes in another one that the
+installer never touches and that travels in the backups.
 
-### Copias
+### Backups
 
-- Diarias y antes de cada actualización, cifradas en la casa con una clave propia de esa casa.
-- El almacén del central solo deja añadir: una casa comprometida no puede borrar sus copias.
-- El central replica las copias a un segundo sitio fuera de él.
-- Una copia que no se ha restaurado nunca no cuenta: la reinstalación de la casa de pruebas se
-  ensaya de forma periódica.
+- Daily and before every update, encrypted in the home with a key specific to that home.
+- The central storage is append-only: a compromised home cannot delete its backups.
+- The central server replicates the backups to a second location outside itself.
+- A backup that has never been restored does not count: reinstalling the test home is rehearsed
+  periodically.
 
-## Seguridad
+## Security
 
-- **El central es la pieza más sensible**: llega a todas las casas. Acceso con segundo factor,
-  mínimo de personas, copias propias y registro de quién entra dónde.
-- **Los secretos no van al repo.** Viven cifrados en el central y la casa los recibe en el alta. El
-  repo lleva un hook que bloquea secretos, como el del homelab.
-- **Cada casa tiene sus propias claves** de túnel, de copias y de Home Assistant. Perder un mini PC
-  compromete esa casa y ninguna otra; su acceso se revoca en el central.
-- **Datos personales.** Entrar en remoto a una vivienda y guardar datos suyos en la nube exige que
-  el contrato con el cliente lo diga y lo autorice.
+- **The central server is the most sensitive piece**: it reaches every home. Access with a second
+  factor, as few people as possible, its own backups and a record of who enters where.
+- **Secrets do not go in the repo.** They live encrypted on the central server and the home
+  receives them at enrollment. The repo will carry a hook that blocks secrets, like the homelab's.
+- **Each home has its own keys** for the tunnel, the backups and Home Assistant. Losing a mini PC
+  compromises that home and no other; its access is revoked on the central server.
+- **Personal data.** Entering a home remotely and storing its data in the cloud requires the
+  contract with the customer to state it and authorize it.
 
-## Estructura prevista del repo
+## Planned repository layout
 
 ```
 motica/
-├── docs/            spec y decisiones
-├── instalador/      el botón y lo que instala cada pieza de la casa
-├── base/            configuración compartida de Home Assistant y Zigbee2MQTT
-├── manifiesto/      esquema del manifiesto y un cliente de ejemplo
-├── central/         instalación del servidor central y su API
-├── versiones.yml    versión fijada de cada pieza
-└── pruebas/         pruebas que se ejecutan en un Debian limpio
+├── docs/            spec and decisions
+├── installer/       the button and what installs each piece of the home
+├── base/            shared Home Assistant and Zigbee2MQTT configuration
+├── manifest/        manifest schema and an example customer
+├── central/         central server installation and its API
+├── versions.yml     pinned version of every piece
+└── tests/           tests that run on a clean Debian
 ```
 
-Hoy existen `docs/` y `pruebas/`. Lo demás se crea en la fase que lo necesita.
+Today `docs/` and `tests/` exist. The rest is created in the phase that needs it.
 
-## Riesgos y supuestos por validar
+## Risks and assumptions to validate
 
-| Riesgo | Qué hacemos |
+| Risk | What we do |
 |---|---|
-| Una versión nueva de Home Assistant deja de instalarse o de arrancar fuera de un contenedor | `pruebas/ha-core-debian.sh` lo comprueba en un Debian limpio antes de fijar cada versión. Hoy pasa: ver abajo |
-| Home Assistant pide un Python más nuevo que el de Debian | El instalador trae su propio Python con `uv` |
-| Integraciones que necesitan librerías del sistema o complementos | Se listan al portar cada escenario; lo que no funcione sin complemento no entra en el catálogo |
-| Portar la lógica de Node-RED a Home Assistant cuesta más de lo previsto | Se porta escenario a escenario, empezando por los primeros que se ofrecen a clientes |
-| El central cae | La casa sigue funcionando; se pierde acceso remoto y monitorización hasta que vuelve. Se reconstruye con su propio instalador y sus copias |
-| Lo que el cliente cambia desde la interfaz choca con lo generado | Carpetas separadas; pendiente de probar con casos reales |
-| Todo depende de una persona | Este repo y esta spec deben bastar para que otra instale una casa |
+| A new Home Assistant version stops installing or starting outside a container | `tests/ha-core-debian.sh` checks it on a clean Debian before each version is pinned. It passes today: see below |
+| Home Assistant requires a newer Python than Debian ships | The installer brings its own Python with `uv` |
+| Integrations that need system libraries or add-ons | Listed as each scenario is ported; whatever does not work without an add-on stays out of the catalog |
+| Porting the Node-RED logic to Home Assistant costs more than expected | Ported scenario by scenario, starting with the first ones offered to customers |
+| The central server goes down | The home keeps working; remote access and monitoring are lost until it is back. It is rebuilt with its own installer and backups |
+| What the customer changes from the interface collides with what is generated | Separate folders; still to be tried with real cases |
+| Everything depends on one person | This repo and this spec must be enough for someone else to install a home |
 
-### Prueba del supuesto de más riesgo
+### Test of the riskiest assumption
 
-`pruebas/ha-core-debian.sh`, ejecutada el 2026-11-28 en un contenedor desechable de Debian 13
-(x86_64): **pasa**.
+`tests/ha-core-debian.sh`, run on 2026-11-28 in a throwaway Debian 13 container (x86_64):
+**passes**.
 
-| Qué | Resultado |
+| What | Result |
 |---|---|
-| Python | 3.14.10, instalado con `uv` (Debian 13 trae uno más antiguo) |
-| Home Assistant | 2026.11.3, la última publicada, instalada sin compilar nada |
-| Arranque | La web responde en el puerto 8123 a los pocos segundos |
-| Tiempo total | 67 segundos, de Debian limpio a Home Assistant respondiendo |
-| Errores en el registro | Uno: falta `ffmpeg`, que la prueba no instala. El instalador real lo incluirá |
+| Python | 3.14.10, installed with `uv` (Debian 13 ships an older one) |
+| Home Assistant | 2026.11.3, the latest release, installed without compiling anything |
+| Startup | The web interface answers on port 8123 within seconds |
+| Total time | About one minute, from clean Debian to Home Assistant answering |
+| Errors in the log | In one of two runs, one: `ffmpeg` is missing, which the test does not install. The real installer will include it |
 
-Lo que la prueba **no** cubre: systemd (en el contenedor Home Assistant se lanza a mano), hardware
-real, Zigbee, y el comportamiento tras varias horas o tras una actualización entre versiones.
+What the test does **not** cover: systemd (in the container Home Assistant is started by hand),
+real hardware, Zigbee, and behaviour after several hours or after an update between versions.
 
-## Preguntas abiertas
+## Open questions
 
-1. **Dominio y proveedor** del servidor central, y en qué país se aloja.
-2. **Instalación de Debian**: ¿USB desatendido desde el principio, o Debian a mano y un comando
-   mientras haya pocas casas?
-3. **Coordinador Zigbee**: USB o por red (el homelab usa uno por red).
-4. **Qué datos de sensores suben al central**, si alguno, y con qué consentimiento.
-5. **Base de datos**: ¿la del central sustituye a la D1 de `motica-web` o conviven?
-6. **Acceso del cliente desde fuera**: ¿basta el inicio de sesión de Home Assistant con segundo
-   factor o queremos una barrera más delante?
-7. **Avisos**: a qué canal llegan las alertas y quién responde.
-8. **Ritmo de actualizaciones** y cuánto tiempo pasa una versión en la casa de pruebas.
-9. **Fuera de la primera versión**: voz, cámaras, Matter, energía solar. ¿Alguno es imprescindible
-   para el primer cliente?
-10. **Dónde vive el catálogo**: sigue en el vault del homelab o se trae a este repo.
+1. **Domain and provider** for the central server, and which country hosts it.
+2. **Debian installation**: unattended USB from the start, or Debian by hand plus one command while
+   there are few homes?
+3. **Zigbee coordinator**: USB or networked (the homelab uses a networked one).
+4. **Which sensor data goes up to the central server**, if any, and with what consent.
+5. **Database**: does the central one replace `motica-web`'s D1, or do they coexist?
+6. **Customer access from outside**: is the Home Assistant login with a second factor enough, or
+   do we want another barrier in front?
+7. **Alerts**: which channel they reach and who responds.
+8. **Update cadence** and how long a version stays in the test home.
+9. **Out of the first version**: voice, cameras, Matter, solar. Is any of them essential for the
+   first customer?
+10. **Where the catalog lives**: it stays in the homelab vault or it moves to this repo. Its ids
+    and texts are in Spanish today; this repo is in English.
 
-## Fases
+## Phases
 
-| Fase | Qué entrega | Hecho cuando |
+| Phase | What it delivers | Done when |
 |---|---|---|
-| 0 | Esta spec y la prueba de Home Assistant Core en Debian | Revisada por los socios |
-| 1 | Casa mínima: instalador que deja Home Assistant, Zigbee2MQTT y Mosquitto en un Debian limpio | Un comando levanta una casa vacía en una máquina virtual |
-| 2 | Central mínimo: WireGuard, Caddy y alta de una casa | Entramos por SSH y por web a la casa de pruebas desde fuera |
-| 3 | Copias y restauración | Se borra la casa de pruebas y vuelve igual con el mismo comando |
-| 4 | Monitorización central | Apagar la casa de pruebas genera un aviso |
-| 5 | Manifiesto, generador y primeros escenarios portados | La casa de pruebas ejecuta un escenario del catálogo definido solo en su manifiesto |
-| 6 | Actualizaciones por anillos con vuelta atrás | Una versión rota se revierte sola en la casa de pruebas |
-| 7 | Integración con `motica-web` | El configurador escribe el manifiesto |
+| 0 | This spec and the Home Assistant Core on Debian test | Reviewed by the partners |
+| 1 | Minimal home: installer that leaves Home Assistant, Zigbee2MQTT and Mosquitto on a clean Debian | One command brings up an empty home in a virtual machine |
+| 2 | Minimal central server: WireGuard, Caddy and enrollment of one home | We reach the test home over SSH and web from outside |
+| 3 | Backups and restore | The test home is wiped and comes back identical with the same command |
+| 4 | Central monitoring | Turning off the test home raises an alert |
+| 5 | Manifest, generator and first ported scenarios | The test home runs a catalog scenario defined only in its manifest |
+| 6 | Ring-based updates with rollback | A broken version rolls back by itself in the test home |
+| 7 | Integration with `motica-web` | The configurator writes the manifest |

@@ -1,25 +1,26 @@
 # Motica
 
-Home Assistant adaptado a cada cliente, en un mini PC instalado en su casa: una base compartida,
-instalación y reinstalación con un botón, acceso remoto y monitorización desde un servidor central
-propio, y lo particular de cada casa guardado en la nube.
+A Home Assistant tailored to each customer, on a mini PC installed in their home: a shared base,
+one-button install and reinstall, remote access and monitoring from our own central server, and
+each home's specifics stored in the cloud.
 
-El repo está en la **fase 0**: la spec y una prueba del supuesto de más riesgo. Todavía no instala
-nada.
+The repo is in **phase 0**: the spec and a test of its riskiest assumption. It does not install
+anything yet.
 
-- [docs/SPEC.md](docs/SPEC.md): qué construimos, decisiones tomadas, arquitectura, riesgos,
-  preguntas abiertas y fases.
-- [pruebas/ha-core-debian.sh](pruebas/ha-core-debian.sh): instala y arranca Home Assistant Core en
-  un Debian limpio, sin Docker.
+- [docs/SPEC.md](docs/SPEC.md): what we build, decisions taken, architecture, risks, open questions
+  and phases.
+- [tests/ha-core-debian.sh](tests/ha-core-debian.sh): installs and starts Home Assistant Core on a
+  clean Debian, without Docker.
+- [AGENTS.md](AGENTS.md): rules for working in this repo. Everything here is written in English.
 
-## Ejecutar la prueba
+## Running the test
 
-En un contenedor desechable (Docker solo se usa aquí, para tener un Debian limpio; en las casas no
-hay Docker):
+In a throwaway container (Docker is only used here, to get a clean Debian; there is no Docker in
+the homes):
 
 ```bash
-docker run --rm --platform linux/amd64 -v "$PWD/pruebas:/pruebas:ro" debian:13 bash /pruebas/ha-core-debian.sh
+docker run --rm --platform linux/amd64 -v "$PWD/tests:/tests:ro" debian:13 bash /tests/ha-core-debian.sh
 ```
 
-Termina con `OK` si Home Assistant responde en el puerto 8123. Para probar una versión concreta
-antes de fijarla, pasa `-e HA_VERSION=2026.11.3` (y `-e PYTHON_VERSION=3.14`) a `docker run`.
+It ends with `OK` if Home Assistant answers on port 8123. To try a specific version before pinning
+it, pass `-e HA_VERSION=2026.11.3` (and `-e PYTHON_VERSION=3.14`) to `docker run`.
