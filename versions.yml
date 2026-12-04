@@ -1,0 +1,9 @@
+# Pinned component versions for Motica home servers.
+# Every repo revision is a set tested together on clean Debian.
+
+debian: "13"
+python: "3.14.10"
+homeassistant: "2026.11.3"
+nodejs: "24.23.0"
+zigbee2mqtt: "2.14.4"
+mosquitto: "debian"

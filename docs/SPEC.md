@@ -155,28 +155,147 @@ Three pieces:
 Installing a new home and rebuilding one that died are **the same operation**. The only difference
 is that in the second case a backup already exists to restore.
 
-1. **Enrollment on the central server.** The customer is created: its manifest, its WireGuard key
-   pair, its backup key and a single-use enrollment code that expires.
-2. **The button.** A single command is run on the mini PC with that code. In a second stage it
-   becomes a USB stick that installs Debian unattended and runs the command by itself.
-3. **What the installer does**, without asking anything:
-   1. Prepares the system: users, key-only SSH, automatic security updates.
-   2. Redeems the enrollment code and receives that home's secrets and manifest from the central
-      server.
-   3. Brings up the WireGuard tunnel. From here on we can get in even if something fails later.
-   4. Installs Mosquitto, Zigbee2MQTT and Home Assistant at the versions pinned in the repo.
-   5. Generates the configuration: shared base + customer manifest.
-   6. If a backup of that home exists, restores the state: Zigbee pairings, users, whatever was
-      created from the interface.
-   7. Enables metrics, backups and the agent, and checks that everything answers before the
-      enrollment is considered done.
+New homes are provisioned, paired and tested **in the workshop**, not at the customer's home. The
+on-site visit is physical installation and verification only.
 
-The installer can be run again on an already installed home without breaking anything: it
-converges to the intended state. That is what makes reinstalling safe and what the agent uses to
-update.
+### Prerrequisitos del taller
 
-Physical work stays outside "one button": plugging in the Zigbee coordinator and, in a new home,
-pairing the devices. In a reinstall the pairings come back with the backup.
+El técnico del taller necesita:
+
+- Un ordenador principal del taller con SSH, acceso al central server y conexión a Internet.
+- El mini PC de Pepe conectado por Ethernet al ordenador del taller (o una IP estática/reserva
+  DHCP conocida).
+- El código de alta de un uso de Pepe, generado por el central server durante el enroll del
+  cliente.
+- Acceso al central server para crear el cliente, generar claves WireGuard, clave de backup de
+  `restic`, subdominio (`customer.<domain>`) y el código de alta.
+
+### Onboarding de una nueva casa — fases
+
+1. **Visita previa (plano de la casa).** El técnico va a casa de Pepe solo para medir y apuntar:
+   dónde está el router, si hay un puerto Ethernet libre y un enchufe al lado, y escanea los canales
+   de WiFi. Ese escaneo fija el canal Zigbee antes de crear la red (cambiarlo después puede obligar
+   a re-emparejar dispositivos). No se instala nada en esta visita.
+2. **Alta de Pepe en el central.** La configuración del configurador (`motica-web`) se convierte en
+   el manifiesto de Pepe. El central genera: clave WireGuard, clave de backup de `restic`,
+   subdominio `pepe.<domain>` y un código de alta de un uso que expira (ej. 24 h).
+3. **Provisión en el taller ("el botón").** Desde el ordenador del taller, un comando instala y
+   configura el mini PC recién comprado para Pepe. Detalle a continuación. En la mesa de trabajo se
+   conecta el coordinador Zigbee, se emparejan los dispositivos con el nombre del manifiesto, se
+   etiqueta cada uno con la habitación de destino, se prueban los escenarios, se simula un corte de
+   luz para verificar el arranque automático, se deja la unidad funcionando ~48 h (burn-in) y se
+   confirma que existe la primera copia cifrada en el central.
+4. **Instalación en casa de Pepe.** El mini PC va por cable al router (nunca WiFi; el túnel sale hacia
+   fuera, el router no se toca). Se enchufan primero los aparatos alimentados (bombillas, enchufes,
+   que actúan como repetidores Zigbee) y después los sensores a pilas. Se recorre cada escenario con
+   Pepe, se instala la app y se crea su usuario con segundo factor. Antes de salir, se verifica desde
+   el central que la casa está en verde y se lanza un backup.
+5. **Primera semana.** Vigilancia más estrecha desde el central y ajustes de parámetros del
+   manifiesto en remoto, sin volver a casa.
+
+### Provisión en el taller ("el botón")
+
+Un x86 mini PC llega con Debian limpio instalado (el instalador de Motica **asume Debian**; no
+instala el SO). Si llega con SSD vacío, se instala Debian una sola vez —a mano o con USB
+desatendido— y luego se ejecuta el comando de provisión. Con pocas casas, Debian a mano en el taller
+es más simple y robusto que mantener un USB compartido.
+
+El BIOS del mini PC se configura una sola vez por unidad: **Restore on AC Power Loss = Power On**
+(de modo que un corte de luz nunca deje la casa sin domótica). Standardizar en un solo modelo de
+mini PC reduce esto a una secuencia de teclas fija.
+
+Una vez Debian está instalado y reachable en el taller, el técnico ejecuta desde su ordenador
+principal un comando como:
+
+```
+motica provision <customer> --host <ip-del-mini-pc-en-el-taller>
+```
+
+O, si prefiere ejecutar directamente en el mini PC (por USB o consola física), el mismo comando sin
+`--host`. El comando orquesta el central server y el mini PC sin preguntar nada:
+
+1. **Central enrollment y pre-flight.** Verifica el manifiesto de Pepe en el central y obtiene el
+   código de alta de un uso. Conecta al mini PC por SSH y comprueba: arquitectura (`x86_64`),
+   release de Debian, espacio libre en SSD (mínimo 20 GB libres; recomendado 64 GB), reloj
+   sincronizado, enlace Ethernet activo, y que la máquina no sea ya un servidor activo de otro
+   cliente.
+2. **System bootstrap.** Crea el usuario de servicio `homeassistant`. Configura SSH: solo claves,
+   solo para usuarios listados en el repo (clave pública del taller temporal + claves del repo).
+   Habilita actualizaciones de seguridad automáticas de Debian (`unattended-upgrades`), limita el
+   crecimiento de `journald`, e instala paquetes del sistema: `wireguard-tools`, `mosquitto`,
+   `ffmpeg`, `restic`, `uv` y la versión de Node.js pinchada en `versions.yml`.
+   - Fija `hostname` a `motica-<customer>` (ej. `motica-pepe`).
+   - Fija timezone del SO y de Home Assistant según el manifiesto (ej. `Europe/Madrid`).
+   - Configura firewall: solo WireGuard (UDP 51820) y SSH (túnel + red local); deniega el resto.
+3. **Enrollment redemption.** El mini PC canjea el código de alta contra la API del central por HTTPS
+   y recibe solo lo de esa casa: configuración WireGuard y claves, clave y endpoint de backup de
+   `restic`, y manifiesto. El código se invalida inmediatamente. Si falla, se regenera un nuevo
+   código y se reintenta; el enroll es idempotente en el central.
+4. **WireGuard tunnel.** Activa `wg-quick@wg0` mediante `systemd` y verifica el handshake con el
+   central. Desde ahí se puede llegar al mini PC por el túnel incluso si algo falla después, y
+   `customer.<domain>` se enruta por Caddy.
+5. **Native automation stack.**
+   - Configura **Mosquitto** como servicio `systemd` con credenciales locales generadas por casa.
+   - Instala **Zigbee2MQTT** a la versión pinchada, configurado con el canal Zigbee elegido en la
+     visita previa, `pan_id` y `network_key` recién generados, y la dirección del coordinador (USB o
+     de red).
+   - Instala **Home Assistant Core** a la versión pinchada usando `uv` y la versión de Python pinchada
+     dentro de un directorio versionado con un symlink `current` (permite rollback instantáneo) y una
+     unidad `systemd`.
+6. **Configuration generation.** Descarga la `base/` compartida del repo, la combina con el
+   manifiesto de Pepe en la carpeta de configuración generada (separada de la configuración manejada
+   por la interfaz de usuario), y ejecuta el linter de automatizaciones y el check de configuración
+   de Home Assistant.
+7. **State restore, monitoring, backups and agent.** Si ya existe una copia de esa casa
+   (reinstalación tras fallo de hardware), restaura el estado (`restic`: base de datos de
+   Zigbee2MQTT, usuarios, lo creado desde la interfaz). Si es una casa nueva, empieza limpia. Inicia
+   `mosquitto`, `zigbee2mqtt` y `home-assistant` en orden, y habilita la recolección de métricas
+   central, copias diarias y pre-update cifradas con `restic`, y el agente de Motica.
+   - El **agente de Motica** consulta al central qué versión de Home Assistant y Zigbee2MQTT debe
+     correr y la aplica; reporta el estado del home.
+8. **Verification and cleanup.** Verifica desde el ordenador del taller que Home Assistant responde
+   localmente y vía `https://customer.<domain>`, que Zigbee2MQTT está conectado a Mosquitto, y que
+   las métricas llegan a VictoriaMetrics/Grafana. Remueve cualquier clave SSH temporal del taller
+   para que solo queden las claves autorizadas del repo.
+
+### Idempotency y reemplazo de un mini PC fallido
+
+El instalador puede ejecutarse de nuevo sobre una casa ya instalada sin romper nada: converge al
+estado deseado. Eso hace que reinstalar sea seguro y es lo que usa el agente para actualizar.
+
+El trabajo físico se queda fuera del "botón": enchufar el coordinador Zigbee y, en una casa nueva,
+emparejar los dispositivos. En una reinstalación tras fallo de hardware, el mini PC de reemplazo
+ejecuta el mismo comando de taller y la backup restaura usuarios, estado de la interfaz y la base de
+datos de Zigbee2MQTT. El coordinador se queda en la casa; si se reemplaza por uno nuevo (USB), es
+posible que algunos dispositivos necesiten re-emparejarse parcialmente porque cambian los keys de
+enlace.
+
+### Coordinador Zigbee: USB vs red (primera versión)
+
+Para la primera versión se usa un **coordinador USB**. Es más barato, se lleva físicamente del
+taller a casa de Pepe, y si el servidor muere y se reemplaza, el coordinador se queda en la casa y
+los pairings sobreviven gracias al backup de Zigbee2MQTT. Se evalúa un coordinador de red solo si
+el costo y la complejidad de cablear hasta el centro de la casa se justifican por reemplazos
+frecuentes de servidores.
+
+### Checklists físicas
+
+**Antes de ir a casa de Pepe:**
+- Mini PC con Ethernet al router (nunca WiFi).
+- Coordinador Zigbee USB enchufado.
+- Pegatinas con nombre de habitación para cada dispositivo.
+- App de Home Assistant instalada en el teléfono de Pepe.
+
+**Antes de salir de casa de Pepe:**
+- Cada escenario probado con Pepe.
+- Usuario de Pepe creado con segundo factor.
+- Central muestra la casa en verde.
+- Backup manual lanzado y confirmado en el central.
+
+**Burn-in en el taller:**
+- Simular corte de luz y verificar que el mini PC arranca solo al volver la corriente.
+- Dejar el mini PC encendido ~48 h para detectar hardware defectuoso o sensores inestables.
+- Confirmar que existe la primera copia cifrada en el central.
 
 ## Updates
 
@@ -299,7 +418,8 @@ motica/
 └── tests/           tests that run on a clean Debian
 ```
 
-Today `docs/` and `tests/` exist. The rest is created in the phase that needs it.
+Today `docs/`, `tests/`, `installer/` and `versions.yml` exist. The rest is created in the phase
+that needs it.
 
 ## Risks and assumptions to validate
 
@@ -351,7 +471,7 @@ real hardware, Zigbee, and behaviour after several hours or after an update betw
 | Phase | What it delivers | Done when |
 |---|---|---|
 | 0 | This spec and the Home Assistant Core on Debian test | Reviewed by the partners |
-| 1 | Minimal home: installer that leaves Home Assistant, Zigbee2MQTT and Mosquitto on a clean Debian | One command brings up an empty home in a virtual machine |
+| 1 | Minimal home: installer that leaves Home Assistant, Zigbee2MQTT and Mosquitto on a clean Debian | Clean-Debian container test (`tests/phase1-debian.sh`) passes (install, idempotency, Mosquitto auth, Zigbee2MQTT build, HA `:8123` with 0 errors); `systemd`, `provision.sh` SSH and real Zigbee hardware still to validate on the test mini PC |
 | 2 | Minimal central server: WireGuard, Caddy and enrollment of one home | We reach the test home over SSH and web from outside |
 | 3 | Backups and restore | The test home is wiped and comes back identical with the same command |
 | 4 | Central monitoring | Turning off the test home raises an alert |
