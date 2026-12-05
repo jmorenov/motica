@@ -405,7 +405,8 @@ ensure_user_and_dirs() {
   fi
   usermod -aG dialout "$SERVICE_USER"
 
-  install -d -m 0755 "$INSTALL_ROOT" "$INSTALL_ROOT/homeassistant" "$INSTALL_ROOT/zigbee2mqtt" "$INSTALL_ROOT/node"
+  # Root owns the program directories, so the service user cannot repoint the current symlinks.
+  install -d -o root -g root -m 0755 "$INSTALL_ROOT" "$INSTALL_ROOT/homeassistant" "$INSTALL_ROOT/zigbee2mqtt" "$INSTALL_ROOT/node"
   install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$DATA_ROOT"
   install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$HA_CONFIG_DIR" "$HA_CONFIG_DIR/generated" "$Z2M_DATA_DIR"
   install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$HA_CONFIG_DIR/.storage"
@@ -485,7 +486,7 @@ install_uv() {
   download_verified \
     "https://github.com/astral-sh/uv/releases/download/${PINNED_UV}/uv-x86_64-unknown-linux-gnu.tar.gz" \
     "$tmp/uv.tar.gz" "$PINNED_UV_SHA256"
-  tar -xzf "$tmp/uv.tar.gz" -C "$tmp"
+  tar -xzf "$tmp/uv.tar.gz" --no-same-owner -C "$tmp"
   install -m 0755 "$tmp/uv-x86_64-unknown-linux-gnu/uv" "$tmp/uv-x86_64-unknown-linux-gnu/uvx" /usr/local/bin/
   rm -rf "$tmp"
   [ "$(/usr/local/bin/uv --version | awk '{print $2}')" = "$PINNED_UV" ] || die "uv reports an unexpected version after install."
@@ -687,7 +688,7 @@ install_nodejs() {
       "$tmp/node.tar.xz" "$PINNED_NODE_SHA256"
     rm -rf "$node_dir"
     install -d "$node_dir"
-    tar -xJf "$tmp/node.tar.xz" --strip-components=1 -C "$node_dir"
+    tar -xJf "$tmp/node.tar.xz" --no-same-owner --strip-components=1 -C "$node_dir"
     rm -rf "$tmp"
   else
     log "Node.js ${PINNED_NODE} already installed."
@@ -709,6 +710,8 @@ install_nodejs() {
       --prefix "$node_dir" "$tmp/pnpm.tgz" >/dev/null
     rm -rf "$tmp"
   fi
+  # The Node.js tarball carries UID 1000, the first human account (often the admin): root owns it.
+  chown -hR root:root "$INSTALL_ROOT/node"
   chmod -R a+rX "$node_dir"
   log "Node.js $("$current_link/bin/node" --version), pnpm $(PATH="$current_link/bin:$PATH" "$current_link/bin/pnpm" --version)"
 }
