@@ -22,7 +22,11 @@ ZIGBEE_ADAPTER=""
 ZIGBEE_CHANNEL="20"
 ZIGBEE_CHANNEL_SET="0"
 ADMIN_USER="${SUDO_USER:-}"
-SERVICE_USER="motica"
+# System account (no login, no sudo) that runs Home Assistant and Zigbee2MQTT. The admin login on
+# customer boxes is "motica", so the two must never be the same account.
+SERVICE_USER="motica-svc"
+# Earlier installer versions ran the services as "motica"; its files are moved to SERVICE_USER.
+LEGACY_SERVICE_USER="motica"
 INSTALL_ROOT="/opt/motica"
 DATA_ROOT="/var/lib/motica"
 CONFIG_DIR="/etc/motica"
@@ -52,7 +56,8 @@ Options:
   --zigbee-channel <num>   Zigbee channel 11-26 (default: 20). Only applied when the Zigbee network is
                            first created; changing it later requires re-pairing every device.
   --admin-user <name>      Existing sudo user that keeps SSH access with its authorized key
-                           (default: the user that invoked sudo). Password login is disabled.
+                           (default: the user that invoked sudo; recommended name: motica).
+                           Password login is disabled. Must not be the service user motica-svc.
   -h, --help               Show this help
 EOF
 }
@@ -227,12 +232,76 @@ check_coordinator_reachable() {
   esac
 }
 
+uid_min() {
+  local value
+  value="$(awk '$1 == "UID_MIN" { print $2; exit }' /etc/login.defs 2>/dev/null || true)"
+  printf '%s' "${value:-1000}"
+}
+
+login_shell() {
+  getent passwd "$1" | cut -d: -f7
+}
+
+is_nologin_shell() {
+  case "$1" in
+    */nologin|*/false) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A system UID with no login shell: what useradd --system --shell nologin creates.
+is_system_account() {
+  [ "$(id -u "$1")" -lt "$(uid_min)" ] && is_nologin_shell "$(login_shell "$1")"
+}
+
+# Prints why an existing account must not run the services; prints nothing if it is fit.
+service_account_problems() {
+  local user="$1"
+  local uid shell home password group
+  uid="$(id -u "$user")"
+  shell="$(login_shell "$user")"
+  home="$(getent passwd "$user" | cut -d: -f6)"
+  [ "$uid" -lt "$(uid_min)" ] || printf '  - UID %s is a regular (human) UID, not a system one\n' "$uid"
+  is_nologin_shell "$shell" || printf '  - it has a login shell (%s)\n' "$shell"
+  for group in sudo adm wheel admin; do
+    if id -nG "$user" | tr ' ' '\n' | grep -qx "$group"; then
+      printf '  - it is a member of the %s group\n' "$group"
+    fi
+  done
+  password="$(getent shadow "$user" | cut -d: -f2)"
+  case "$password" in
+    '!'*|'*'*) ;;
+    *) printf '  - it has a usable password\n' ;;
+  esac
+  if [ -s "$home/.ssh/authorized_keys" ]; then
+    printf '  - it has SSH keys in %s\n' "$home/.ssh/authorized_keys"
+  fi
+}
+
+check_service_user() {
+  [ "$ADMIN_USER" != "$SERVICE_USER" ] \
+    || die "--admin-user must not be the service user '$SERVICE_USER': Home Assistant and Zigbee2MQTT must not run as a sudo account. Use the admin login (recommended: motica)."
+  if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    local problems
+    problems="$(service_account_problems "$SERVICE_USER")"
+    [ -z "$problems" ] || die "Account '$SERVICE_USER' already exists but looks like a login or admin account:
+$problems
+Refusing to run Home Assistant and Zigbee2MQTT as it. Remove or rename that account (the installer recreates '$SERVICE_USER' as a system account without login), then re-run."
+  fi
+}
+
 # Password login over SSH is disabled below, so refuse to continue unless someone keeps a way in.
 check_admin_access() {
   local hint="Run provision.sh from the workshop (it uses your key), or pass --admin-user <sudo user with ~/.ssh/authorized_keys>."
   [ -n "$ADMIN_USER" ] || die "No admin user. $hint"
   [ "$ADMIN_USER" != "root" ] || die "--admin-user must not be root: root login over SSH is disabled. $hint"
   id -u "$ADMIN_USER" >/dev/null 2>&1 || die "Admin user '$ADMIN_USER' does not exist. $hint"
+  if is_system_account "$ADMIN_USER"; then
+    if [ "$ADMIN_USER" = "$LEGACY_SERVICE_USER" ]; then
+      die "'$ADMIN_USER' is the system account that an earlier Motica install created to run the services; it cannot log in. Run the installer once with another sudo user (--admin-user <user>) so it moves the service files to '$SERVICE_USER'. Then: userdel $LEGACY_SERVICE_USER; adduser $LEGACY_SERVICE_USER; usermod -aG sudo $LEGACY_SERVICE_USER; copy your SSH key to it."
+    fi
+    die "Admin user '$ADMIN_USER' is a system account without a login shell. $hint"
+  fi
 
   local home keys
   home="$(getent passwd "$ADMIN_USER" | cut -d: -f6)"
@@ -398,12 +467,58 @@ EOF
   nft list table inet motica >/dev/null 2>&1 || die "Firewall table inet motica is not loaded."
 }
 
+# Earlier installers ran the services as "motica": either an account they created themselves or,
+# on boxes where "motica" was already the admin login, that sudo account. Detected by who owns the
+# data directory; its files under /opt/motica, /var/lib/motica and /etc/motica move to SERVICE_USER.
+migrate_legacy_service_user() {
+  [ "$LEGACY_SERVICE_USER" != "$SERVICE_USER" ] || return 0
+  id -u "$LEGACY_SERVICE_USER" >/dev/null 2>&1 || return 0
+  [ -d "$DATA_ROOT" ] || return 0
+  [ "$(stat -c %U "$DATA_ROOT")" = "$LEGACY_SERVICE_USER" ] || return 0
+
+  local old_uid old_gid
+  old_uid="$(id -u "$LEGACY_SERVICE_USER")"
+  old_gid="$(id -g "$LEGACY_SERVICE_USER")"
+  warn "Home Assistant and Zigbee2MQTT ran as '$LEGACY_SERVICE_USER' (earlier installer). Moving their files to '$SERVICE_USER'..."
+
+  if systemd_running; then
+    local unit
+    for unit in motica-homeassistant.service motica-zigbee2mqtt.service; do
+      if systemctl is-active --quiet "$unit"; then
+        systemctl stop "$unit"
+      fi
+    done
+  fi
+
+  local dirs=()
+  local dir
+  for dir in "$INSTALL_ROOT" "$DATA_ROOT" "$CONFIG_DIR"; do
+    [ ! -d "$dir" ] || dirs+=("$dir")
+  done
+  find "${dirs[@]}" -uid "$old_uid" -exec chown -h "$SERVICE_USER" {} +
+  find "${dirs[@]}" -gid "$old_gid" -exec chgrp -h "$SERVICE_USER" {} +
+  RESTART_HA="1"
+  RESTART_Z2M="1"
+
+  if is_system_account "$LEGACY_SERVICE_USER"; then
+    warn "The old service account '$LEGACY_SERVICE_USER' owns nothing of Motica now. Remove it with: userdel $LEGACY_SERVICE_USER. Then create '$LEGACY_SERVICE_USER' as the admin login (adduser $LEGACY_SERVICE_USER; usermod -aG sudo $LEGACY_SERVICE_USER) if you want the standard name."
+  else
+    warn "'$LEGACY_SERVICE_USER' stays your admin login and no longer runs the services. An earlier installer added it to the dialout group; remove it with 'gpasswd -d $LEGACY_SERVICE_USER dialout' if it does not need serial ports."
+  fi
+  log "Service files now belong to '$SERVICE_USER'."
+}
+
 ensure_user_and_dirs() {
   if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
-    log "Creating system user $SERVICE_USER..."
-    useradd --system --create-home --home-dir "$DATA_ROOT" --shell /usr/sbin/nologin "$SERVICE_USER"
+    log "Creating system user $SERVICE_USER (no login, no sudo)..."
+    useradd --system --no-create-home --home-dir "$DATA_ROOT" --shell /usr/sbin/nologin "$SERVICE_USER"
   fi
+  local problems
+  problems="$(service_account_problems "$SERVICE_USER")"
+  [ -z "$problems" ] || die "Service account '$SERVICE_USER' is not a system account without login:
+$problems"
   usermod -aG dialout "$SERVICE_USER"
+  migrate_legacy_service_user
 
   # Root owns the program directories, so the service user cannot repoint the current symlinks.
   install -d -o root -g root -m 0755 "$INSTALL_ROOT" "$INSTALL_ROOT/homeassistant" "$INSTALL_ROOT/zigbee2mqtt" "$INSTALL_ROOT/node"
@@ -950,6 +1065,7 @@ main() {
   load_versions
   check_host
   resolve_zigbee_settings
+  check_service_user
   check_admin_access
   install_base_packages
   configure_system_limits

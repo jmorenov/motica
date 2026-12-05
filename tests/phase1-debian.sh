@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Smoke test for Phase 1 on a clean Debian 13 container. It covers:
-#   - installer guards: no admin SSH key, root as admin, invalid coordinator
-#   - first run of installer/install-home.sh, second run through installer/provision.sh over SSH as a
-#     non-root sudo user (idempotency, coordinator remembered)
+#   - installer guards: no admin SSH key, root as admin, admin = service user, a login account
+#     named like the service user, invalid coordinator
+#   - service user motica-svc (system account, no login) separate from the admin login "motica"
+#   - migration from the old "motica" service user: a system account created by an earlier
+#     installer, and the pilot case where the admin login "motica" ran the services
+#   - first run of installer/install-home.sh, second run through installer/provision.sh over SSH as
+#     the admin "motica" (idempotency, coordinator remembered)
 #   - pinned and verified uv, Node.js, pnpm and Zigbee2MQTT commit
 #   - SSH: keys only, no root login; nftables firewall loaded
 #   - Mosquitto authentication; Home Assistant connected to Mosquitto out of the box
@@ -21,7 +25,8 @@ STARTUP_TIMEOUT="${STARTUP_TIMEOUT:-180}"
 INSTALLER="$REPO_DIR/installer/install-home.sh"
 VERSIONS="$REPO_DIR/versions.yml"
 COORDINATOR="tcp://127.0.0.1:6638"
-ADMIN=tech
+ADMIN=motica
+SERVICE=motica-svc
 
 step() { printf '\n== %s (%ss)\n' "$1" "$SECONDS"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -64,21 +69,51 @@ expect_failure "invalid coordinator" "Invalid --zigbee-port" \
   bash "$INSTALLER" --versions "$VERSIONS" --zigbee-port "192.168.1.50:6638"
 expect_failure "invalid channel" "between 11 and 26" \
   bash "$INSTALLER" --versions "$VERSIONS" --zigbee-channel 27
+expect_failure "admin user is the service user" "must not be the service user" \
+  bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$SERVICE"
+useradd --create-home --shell /bin/bash --groups sudo "$SERVICE"
+expect_failure "service user name taken by a login account" "looks like a login or admin account" \
+  bash "$INSTALLER" --versions "$VERSIONS" --admin-user nokey
+userdel --remove "$SERVICE" 2>/dev/null
 
-step "Admin user with an SSH key"
-useradd --create-home --groups sudo --shell /bin/bash "$ADMIN"
-printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$ADMIN" >/etc/sudoers.d/motica-test
-chmod 0440 /etc/sudoers.d/motica-test
+# Admin users log in with this key.
 install -d -m 0700 /root/.ssh
 ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519
-install -d -m 0700 -o "$ADMIN" -g "$ADMIN" "/home/$ADMIN/.ssh"
-install -m 0600 -o "$ADMIN" -g "$ADMIN" /root/.ssh/id_ed25519.pub "/home/$ADMIN/.ssh/authorized_keys"
 install -m 0600 /root/.ssh/id_ed25519.pub /root/.ssh/authorized_keys
 printf 'Host *\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile /root/.ssh/known_hosts\n' >/root/.ssh/config
+add_admin() {
+  useradd --create-home --groups sudo --shell /bin/bash "$1"
+  printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$1" >"/etc/sudoers.d/motica-test-$1"
+  chmod 0440 "/etc/sudoers.d/motica-test-$1"
+  install -d -m 0700 -o "$1" -g "$1" "/home/$1/.ssh"
+  install -m 0600 -o "$1" -g "$1" /root/.ssh/id_ed25519.pub "/home/$1/.ssh/authorized_keys"
+}
 
-step "First run of install-home.sh"
-bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" \
-  --zigbee-port "$COORDINATOR" --zigbee-channel 20
+step "Box left by an earlier installer: system account 'motica' runs the services"
+useradd --system --no-create-home --home-dir /var/lib/motica --shell /usr/sbin/nologin motica
+install -d -o motica -g motica -m 0750 /var/lib/motica /var/lib/motica/zigbee2mqtt
+install -d -m 0755 /opt/motica
+install -o motica -g motica /dev/null /var/lib/motica/zigbee2mqtt/legacy-marker
+install -o motica -g motica /dev/null /opt/motica/legacy-marker
+legacy_uid="$(id -u motica)"
+expect_failure "old service account as admin user" "system account that an earlier Motica install created" \
+  bash "$INSTALLER" --versions "$VERSIONS" --admin-user motica
+
+step "First run of install-home.sh (as a temporary admin, migrating the old service account)"
+add_admin tech
+bash "$INSTALLER" --versions "$VERSIONS" --admin-user tech \
+  --zigbee-port "$COORDINATOR" --zigbee-channel 20 2>&1 | tee /tmp/first-run.log
+grep -q "Moving their files to '$SERVICE'" /tmp/first-run.log || fail "Old service account not detected"
+grep -q "Remove it with: userdel motica" /tmp/first-run.log || fail "No instructions to remove the old service account"
+[ "$(stat -c %U /var/lib/motica/zigbee2mqtt/legacy-marker)" = "$SERVICE" ] || fail "Legacy data not moved to $SERVICE"
+[ "$(stat -c %U /opt/motica/legacy-marker)" = "$SERVICE" ] || fail "Legacy program files not moved to $SERVICE"
+[ -z "$(find /opt/motica /var/lib/motica /etc/motica -uid "$legacy_uid" -print -quit)" ] || fail "Files still owned by the old service account"
+echo "Old service account's files moved to $SERVICE"
+
+step "Admin login 'motica' replaces the old service account"
+userdel motica
+add_admin "$ADMIN"
+id -nG "$ADMIN" | tr ' ' '\n' | grep -qx sudo || fail "$ADMIN is not a sudo user"
 
 files_to_compare=(
   /etc/motica/secrets/mosquitto.env
@@ -100,7 +135,11 @@ step "Second run through provision.sh over SSH as '$ADMIN' (idempotency)"
 /usr/sbin/sshd
 expect_failure "provision.sh as root" "Refusing to provision as root" \
   bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 --user root
-bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 --user "$ADMIN" </dev/null
+# No --user: "motica" is the default admin login.
+bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 </dev/null 2>&1 | tee /tmp/second-run.log
+grep -q "Provisioning of 127.0.0.1 finished" /tmp/second-run.log || fail "provision.sh did not finish"
+grep -q "Admin access kept for '$ADMIN'" /tmp/second-run.log || fail "provision.sh did not run as $ADMIN"
+! grep -q "Moving their files" /tmp/second-run.log || fail "Second run migrated again"
 
 for f in "${files_to_compare[@]}"; do
   [ "${before[$f]}" = "$(sha "$f")" ] || fail "$f changed on the second run"
@@ -111,6 +150,22 @@ grep -qx "ZIGBEE_PORT=$COORDINATOR" /etc/motica/coordinator.env || fail "Coordin
 [ -L /opt/motica/zigbee2mqtt/current ] || fail "Missing Zigbee2MQTT current symlink"
 [ -L /opt/motica/node/current ] || fail "Missing Node.js current symlink"
 ! compgen -G '/tmp/motica-install.*' >/dev/null || fail "provision.sh left its upload in /tmp"
+
+step "Service user separate from the admin login"
+[ "$(id -u "$SERVICE")" -lt 1000 ] || fail "$SERVICE does not have a system UID"
+[ "$(getent passwd "$SERVICE" | cut -d: -f7)" = /usr/sbin/nologin ] || fail "$SERVICE has a login shell"
+! id -nG "$SERVICE" | tr ' ' '\n' | grep -qx sudo || fail "$SERVICE is a sudo user"
+for unit in motica-homeassistant motica-zigbee2mqtt; do
+  grep -qx "User=$SERVICE" "/etc/systemd/system/$unit.service" || fail "$unit does not run as $SERVICE"
+done
+for path in /var/lib/motica /var/lib/motica/homeassistant /var/lib/motica/zigbee2mqtt/configuration.yaml \
+  /opt/motica/homeassistant/current/ /opt/motica/zigbee2mqtt/current/; do
+  [ "$(stat -c %U "$path")" = "$SERVICE" ] || fail "$path is not owned by $SERVICE"
+done
+[ "$(stat -c %G /etc/motica/secrets)" = "$SERVICE" ] || fail "Secrets are not readable by $SERVICE"
+[ -z "$(find /opt/motica /var/lib/motica /etc/motica -user "$ADMIN" -print -quit)" ] || fail "The admin login owns service files"
+[ -z "$(find /opt/motica/node/ -not -user root -print -quit)" ] || fail "Node.js is not owned by root (tarball UID leaked)"
+echo "$SERVICE: system UID, nologin, no sudo, owns the service files; $ADMIN owns none; Node.js owned by root"
 
 step "Pinned and verified downloads"
 [ "$(uv --version | awk '{print $2}')" = "$(pin uv)" ] || fail "uv is not the pinned version"
@@ -186,7 +241,7 @@ z2m_status=0
   . "$z2m_env"
   set +a
   cd /opt/motica/zigbee2mqtt/current
-  timeout 240 runuser -u motica -- env HOME=/var/lib/motica NODE_ENV=production \
+  timeout 240 runuser -u "$SERVICE" -- env HOME=/var/lib/motica NODE_ENV=production \
     ZIGBEE2MQTT_DATA=/var/lib/motica/zigbee2mqtt Z2M_ONBOARD_NO_SERVER=1 \
     /opt/motica/node/current/bin/node index.js
 ) >"$z2m_log" 2>&1 || z2m_status=$?
@@ -204,7 +259,7 @@ step "Home Assistant startup, connected to Mosquitto"
 mosquitto_sub -h 127.0.0.1 -p 1883 -u "$MQTT_USER" -P "$MQTT_PASSWORD" \
   -t homeassistant/status -C 1 -W "$((STARTUP_TIMEOUT + 60))" >/tmp/ha-birth.txt 2>&1 &
 sub_pid=$!
-runuser -u motica -- env HOME=/var/lib/motica \
+runuser -u "$SERVICE" -- env HOME=/var/lib/motica \
   /opt/motica/homeassistant/current/venv/bin/hass -c /var/lib/motica/homeassistant \
   >/var/lib/motica/homeassistant/hass-smoke.log 2>&1 &
 ha_pid=$!
@@ -246,13 +301,25 @@ grep -qx online /tmp/ha-birth.txt || { grep -i mqtt "$ha_log" | tail -n 10; fail
 step "A broken Home Assistant configuration fails loudly"
 broken=/var/lib/motica/homeassistant/generated/broken.yaml
 printf 'sensor: [unclosed\n' >"$broken"
-chown motica:motica "$broken"
+chown "$SERVICE:$SERVICE" "$broken"
 expect_failure "broken configuration" "Home Assistant configuration check failed" \
   bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN"
 rm -f "$broken"
 
-step "Re-run after Home Assistant has used its storage"
+step "Pilot box: an earlier installer ran the services as the admin login 'motica'"
+chown -R "$ADMIN:$ADMIN" /var/lib/motica /opt/motica/homeassistant/* /opt/motica/zigbee2mqtt/*
+chown -R "$(id -u "$ADMIN")" /opt/motica/node
+chgrp -R "$ADMIN" /etc/motica/secrets
 out="$(bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" 2>&1)" || { printf '%s\n' "$out" | tail -n 30; fail "Re-run failed"; }
+printf '%s\n' "$out" | grep -q "Moving their files to '$SERVICE'" || fail "Admin login running the services not detected"
+printf '%s\n' "$out" | grep -q "'$ADMIN' stays your admin login" || fail "No explanation for the admin login"
+[ -z "$(find /opt/motica /var/lib/motica /etc/motica -user "$ADMIN" -print -quit)" ] || fail "The admin login still owns service files"
+[ -z "$(find /opt/motica /var/lib/motica /etc/motica -group "$ADMIN" -print -quit)" ] || fail "The admin group still owns service files"
+[ -z "$(find /opt/motica/node/ -not -user root -print -quit)" ] || fail "Node.js not given back to root"
+for dir in /opt/motica /opt/motica/homeassistant /opt/motica/zigbee2mqtt /opt/motica/node; do
+  [ "$(stat -c %U "$dir")" = root ] || fail "$dir is not owned by root"
+done
+echo "Service files moved from the admin login to $SERVICE"
 printf '%s\n' "$out" | grep -q 'already connected to the local Mosquitto broker' \
   || fail "Re-run rewrote the MQTT config entry that Home Assistant already uses"
 pkill -x mosquitto 2>/dev/null || true

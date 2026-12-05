@@ -42,10 +42,16 @@ docker run --rm --platform linux/amd64 --cap-add NET_ADMIN -v "$PWD:/repo:ro" de
 `tests/phase1-debian.sh` checks, on a clean Debian 13:
 
 - The installer refuses to run without an admin user that has an SSH key and `sudo`, with root as
-  admin, or with an invalid coordinator or channel.
+  admin, with the service user `motica-svc` as admin, when an existing `motica-svc` is a login
+  account, or with an invalid coordinator or channel.
+- Migration from an earlier installer that ran the services as `motica`: both an installer-created
+  system account (its files move to `motica-svc` and the installer says to `userdel motica`) and the
+  pilot case where `motica` was the admin login (its files move, it stays the admin).
 - A first run of `installer/install-home.sh`, then a second run through `installer/provision.sh`
-  over SSH as a non-root sudo user, which must leave secrets, generated configuration, the
-  coordinator and the Home Assistant MQTT entry unchanged.
+  over SSH as the admin login `motica` (the default), which must leave secrets, generated
+  configuration, the coordinator and the Home Assistant MQTT entry unchanged.
+- `motica-svc` has a system UID, no login shell and no `sudo`, runs both units and owns the service
+  files; the admin `motica` owns none of them, and Node.js is owned by root.
 - uv, Node.js, pnpm and Zigbee2MQTT match `versions.yml` (downloads are SHA-256 or commit verified).
 - sshd offers public keys only and refuses root; the nftables firewall drops inbound traffic except
   SSH and Home Assistant, and does not open the Zigbee2MQTT frontend.
@@ -93,29 +99,34 @@ too.
 ```
 
 2. Install Debian on the mini PC. Leave the root password empty, so the user you create gets
-   `sudo`, and select the "SSH server" task. In the BIOS, set "Restore on AC Power Loss" to
-   "Power On".
+   `sudo`, name that user **`motica`** (the standard admin login on every customer box), and select
+   the "SSH server" task. In the BIOS, set "Restore on AC Power Loss" to "Power On".
 
-3. Give the coordinator a fixed address (DHCP reservation) and copy your SSH key to the admin user.
-   The installer disables SSH password login and root login, and refuses to run if this key is
-   missing:
+3. Give the coordinator a fixed address (DHCP reservation) and copy your SSH key to `motica`.
+   The installer disables SSH password login and root login, so from then on `motica` logs in with
+   keys only and uses `sudo`. It refuses to run if this key is missing:
 
 ```bash
-ssh-copy-id <admin-user>@<mini-pc-ip>
+ssh-copy-id motica@<mini-pc-ip>
 ```
 
-4. From your workshop computer, provision the mini PC (it logs in as the admin user and runs the
-   installer with `sudo`; you may be asked for the admin password):
+4. From your workshop computer, provision the mini PC (it logs in as `motica`, or the user given
+   with `--user`, and runs the installer with `sudo`; you may be asked for the admin password):
 
 ```bash
 # Network coordinator (pilot)
-./installer/provision.sh --host <mini-pc-ip> --user <admin-user> \
+./installer/provision.sh --host <mini-pc-ip> \
   --zigbee-port tcp://<coordinator-ip>:6638 --zigbee-channel 20
 
 # USB coordinator
-./installer/provision.sh --host <mini-pc-ip> --user <admin-user> \
+./installer/provision.sh --host <mini-pc-ip> \
   --zigbee-port /dev/serial/by-id/<coordinator-id>
 ```
+
+Home Assistant and Zigbee2MQTT run as `motica-svc`, a system account without login or `sudo` that
+the installer creates; never use it as the admin user. A box provisioned by an earlier installer,
+which ran the services as `motica`, is migrated on the next run: the files move to `motica-svc`
+and the installer prints what to do with the old account.
 
 The coordinator is remembered: later runs can omit `--zigbee-port`. The channel is only used when the
 Zigbee network is first created. Without a coordinator, Zigbee2MQTT is installed but not started.
@@ -127,7 +138,7 @@ broker. The Zigbee2MQTT frontend only listens on the mini PC itself; open it thr
 and log in with the token stored on the mini PC:
 
 ```bash
-ssh -L 8080:127.0.0.1:8080 <admin-user>@<mini-pc-ip>
+ssh -L 8080:127.0.0.1:8080 motica@<mini-pc-ip>
 sudo cat /etc/motica/secrets/zigbee2mqtt-frontend-token   # in that SSH session
 # then browse to http://localhost:8080
 ```

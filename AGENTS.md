@@ -55,6 +55,8 @@ If you find Spanish anywhere else, translate it as part of your change.
   touching the Zigbee network and without restarting services whose configuration did not change.
 - **Fail loudly.** A failing step stops the installer with a message that says what failed and
   what to do; never exit silently.
+- **Services never run as the admin.** Home Assistant and Zigbee2MQTT run as the system account
+  `motica-svc`; `motica` is the admin login (key-only SSH + `sudo`). Do not merge the two.
 - **Nothing listens on the network without authentication.** Inbound ports are closed by the
   firewall except SSH (keys only) and Home Assistant from the local network.
 
@@ -77,10 +79,11 @@ If you find Spanish anywhere else, translate it as part of your change.
 
 | What | Where |
 |---|---|
-| Service user for Home Assistant and Zigbee2MQTT | `motica` |
+| Admin login (key-only SSH + `sudo`), standard on every box | `motica` |
+| Service user for Home Assistant and Zigbee2MQTT (system account, no login, no `sudo`; never the admin) | `motica-svc` |
 | Programs (versioned directories + `current` symlinks) | `/opt/motica/{homeassistant,node,zigbee2mqtt}` |
 | Data (Home Assistant config, Zigbee2MQTT database) | `/var/lib/motica/{homeassistant,zigbee2mqtt}` |
 | Coordinator chosen for the home | `/etc/motica/coordinator.env` |
-| Generated secrets (root and `motica` only) | `/etc/motica/secrets/` |
+| Generated secrets (root and `motica-svc` only) | `/etc/motica/secrets/` |
 | systemd units | `motica-homeassistant.service`, `motica-zigbee2mqtt.service`, `mosquitto.service` |
 | Firewall and SSH hardening | `/etc/nftables.conf`, `/etc/ssh/sshd_config.d/10-motica.conf` |

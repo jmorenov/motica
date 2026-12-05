@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 TARGET_HOST=""
-SSH_USER=""
+SSH_USER="motica"
 SSH_PORT="22"
 ZIGBEE_PORT=""
 ZIGBEE_ADAPTER=""
@@ -17,19 +17,20 @@ ZIGBEE_CHANNEL=""
 
 usage() {
   cat <<'EOF'
-Usage: provision.sh --host <ip-or-hostname> --user <admin-user> [options]
+Usage: provision.sh --host <ip-or-hostname> [--user <admin-user>] [options]
 
 Options:
   --host <host>            Target mini PC IP or SSH hostname (required)
   --user <user>            Admin user on the target: a sudo user that logs in with your SSH key
-                           (required; root is refused because the installer disables root login)
+                           (default: motica, the standard admin login on customer boxes; root is
+                           refused because the installer disables root login)
   --ssh-port <port>        SSH port (default: 22)
   --zigbee-port <port>     Coordinator: tcp://<ip>:6638 (network) or /dev/serial/by-id/<id> (USB)
   --zigbee-adapter <name>  Zigbee2MQTT adapter driver (default on the target: ember)
   --zigbee-channel <num>   Zigbee channel 11-26, used only when the network is created (default: 20)
   -h, --help               Show this help
 
-Before the first run, copy your key to the target: ssh-copy-id <admin-user>@<host>
+Before the first run, copy your key to the target: ssh-copy-id motica@<host>
 EOF
 }
 
@@ -85,7 +86,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$TARGET_HOST" ] || { usage; exit 1; }
-[ -n "$SSH_USER" ] || die "--user is required: a sudo user on the target that logs in with your SSH key."
+[ -n "$SSH_USER" ] || die "--user must not be empty: a sudo user on the target that logs in with your SSH key."
 [ "$SSH_USER" != "root" ] || die "Refusing to provision as root: the installer disables root login over SSH. Use a sudo user."
 [ -r "$REPO_ROOT/versions.yml" ] || die "Missing $REPO_ROOT/versions.yml"
 [ -r "$REPO_ROOT/installer/install-home.sh" ] || die "Missing $REPO_ROOT/installer/install-home.sh"

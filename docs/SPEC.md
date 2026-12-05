@@ -85,7 +85,8 @@ The private showcase: catalog and floor-plan configurator per customer.
 | Updates | Managed by us: version pinned in the repo, switch with rollback | Home Assistant's "Update" button, which this installation does not have |
 | Zigbee | Zigbee2MQTT + Mosquitto, native | ZHA (would force revalidating the catalog) |
 | Zigbee coordinator | Network (`tcp://<ip>:6638`, e.g. SMLIGHT SLZB-06M or Sonoff Dongle Max, EFR32 with the `ember` driver) or USB (`/dev/serial/by-id/...`); the installer supports both and the pilot uses a network one | Choosing only one type |
-| Service user | `motica`: one system user runs Home Assistant and Zigbee2MQTT | `homeassistant` (the user runs more than Home Assistant) |
+| Admin login on every mini PC | `motica`: a regular user with `sudo` that logs in over SSH with keys only (decided by the owner on 2026-12-05) | Root login; per-technician accounts on customer boxes |
+| Service user | `motica-svc`: a system account (system UID, no login shell, locked password, no `sudo`) runs Home Assistant and Zigbee2MQTT. The installer refuses to use an existing `motica-svc` that looks like a login account, or an admin user equal to it | `homeassistant` (the user runs more than Home Assistant); `motica` (now the admin login) |
 | Downloads | Every piece pinned in `versions.yml` and verified (SHA-256 or git commit) before use | `curl \| sh`, unpinned versions |
 | Host firewall | nftables, inbound closed except SSH and Home Assistant from the local network | No firewall |
 | Automations | Home Assistant only: YAML packages and blueprints | Node-RED |
@@ -104,8 +105,13 @@ Why the decisions of 2026-12-05 changed:
 - **Remote access** (was "WireGuard to a central server of ours"). The owner has not decided between
   plain WireGuard to our server and Tailscale with a self-hosted Headscale. The rest of this spec
   still describes the WireGuard option as the leading candidate.
-- **Service user** (was `homeassistant`). The installer runs Home Assistant and Zigbee2MQTT under
-  the same user, so it is named after the product.
+- **Service user** (was `homeassistant`, then `motica`). The installer runs Home Assistant and
+  Zigbee2MQTT under the same user, so it is named after the product. On the pilot box the owner
+  created `motica` as the Debian admin login and wants that name on every customer box; the
+  previous installer silently reused that sudo account to run the services. The service account
+  is now `motica-svc`, and a re-run moves the files of an earlier `motica` service user (an
+  installer-created system account, or the admin login itself) to `motica-svc` and explains what
+  to do with the old account.
 
 Two of these decisions carry a cost worth keeping in mind:
 
@@ -223,8 +229,9 @@ An x86 mini PC arrives with a clean Debian installed (the Motica installer **ass
 does not install the operating system). If it arrives with an empty SSD, Debian is installed once,
 by hand or from an unattended USB stick, and then the provisioning command is run. With few homes,
 installing Debian by hand in the workshop is simpler and more robust than maintaining a shared USB.
-When installing Debian by hand: leave the root password empty, so the first user gets `sudo`, and
-select the "SSH server" task.
+When installing Debian by hand: leave the root password empty, so the first user gets `sudo`, name
+that user `motica` (the standard admin login on every customer box), and select the "SSH server"
+task.
 
 The mini PC BIOS is configured once per unit: **Restore on AC Power Loss = Power On** (so a power
 cut never leaves the home without automation). Standardising on one mini PC model (the BMAX B6 Plus
@@ -232,14 +239,15 @@ for the pilot) reduces this to a fixed key sequence; the exact menu on that mode
 checked on the first unit.
 
 Once Debian is installed and reachable in the workshop, the technician copies their SSH key to the
-admin user (`ssh-copy-id <admin-user>@<mini-pc-ip>`) and runs from the workshop computer:
+admin login (`ssh-copy-id motica@<mini-pc-ip>`) and runs from the workshop computer:
 
 ```
-installer/provision.sh --host <mini-pc-ip> --user <admin-user> --zigbee-port tcp://<coordinator-ip>:6638
+installer/provision.sh --host <mini-pc-ip> --zigbee-port tcp://<coordinator-ip>:6638
 ```
 
 The target command is `motica provision <customer> --host <mini-pc-ip>`, which will also talk to the
-central server. `provision.sh` logs in as the admin user with its key, never as root, and runs the
+central server. `provision.sh` logs in as the admin login (`motica` unless `--user` says otherwise)
+with its key, never as root, and runs the
 installer with `sudo`. The installer can also be run directly on the mini PC
 (`sudo installer/install-home.sh ...`). The full command orchestrates the central server and the
 mini PC without asking anything. Steps marked *(phase N)* do not exist yet:
@@ -249,7 +257,8 @@ mini PC without asking anything. Steps marked *(phase N)* do not exist yet:
    architecture (`x86_64`) and the Debian release. Still to add: free SSD space (at least 20 GB free;
    64 GB recommended), clock synchronised, Ethernet link up, and that the machine is not already the
    active server of another customer.
-2. **System bootstrap.** Creates the `motica` service user. Configures SSH: public keys only, no
+2. **System bootstrap.** Creates the `motica-svc` service user (system account, no login, no
+   `sudo`), separate from the `motica` admin login. Configures SSH: public keys only, no
    root login, and refuses to continue unless the admin user has an authorised key and `sudo`, so
    the home can never be left without a way in. Enables automatic Debian security updates
    (`unattended-upgrades`), limits `journald` growth, and installs system packages: `mosquitto`,
@@ -465,7 +474,8 @@ installer never touches and that travels in the backups.
   `git config core.hooksPath .githooks`; tested by `tests/secret-filter.sh`). It is a local hook and
   can be skipped with `--no-verify`: it stops accidents, not someone determined.
 - **Secrets generated in the home** (Mosquitto password, Zigbee2MQTT frontend token) live in
-  `/etc/motica/secrets`, readable only by root and the `motica` user.
+  `/etc/motica/secrets`, readable only by root and the `motica-svc` service user (the `motica`
+  admin reads them with `sudo`).
 - **Nothing in the home listens on the network without authentication.** Inbound traffic is closed
   by nftables except SSH (keys only) and Home Assistant (its own login) from the local network.
   Mosquitto listens on `127.0.0.1` with a password. The Zigbee2MQTT frontend, which can pair
