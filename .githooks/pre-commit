@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Blocks commits that would put secrets or personal data in the repository (docs/SPEC.md, "Security").
+#
+# Enable it once per clone:   git config core.hooksPath .githooks
+# Run it by hand at any time: .githooks/pre-commit
+#
+# It scans every file in the index (what the commit will contain), not only the changed lines, so
+# the tree stays clean as a whole. A line that must contain a match on purpose can carry the marker
+# "secret-scan: allow"; a reviewer then sees it. Matches are reported by file and line, never printed.
+
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+ALLOW_MARKER='secret-scan: allow'
+FORBIDDEN_NAMES='(^|/)(\.env(\..+)?|secrets\.ya?ml|id_(rsa|dsa|ecdsa|ed25519)|[^/]+\.(pem|key|p12|pfx|age|kdbx))$'
+ALLOWED_NAMES='(^|/)\.env\.example$'
+ALLOWED_EMAIL_DOMAINS='@(example\.(com|org|net)|[a-z0-9.-]+\.example|users\.noreply\.github\.com|openssh\.com)$'
+EMAIL='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+
+# kind|extended regular expression (matched case-insensitively)
+PATTERNS=(
+  'private key|-----BEGIN ([A-Z0-9]+ )?PRIVATE KEY-----'
+  'GitHub token|(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})'
+  'AWS access key|(AKIA|ASIA)[0-9A-Z]{16}'
+  'Slack token|xox[abposr]-[A-Za-z0-9-]{10,}'
+  'Google API key|AIza[0-9A-Za-z_-]{35}'
+  'WireGuard private key|PrivateKey[[:space:]]*=[[:space:]]*[A-Za-z0-9+/]{42,43}='
+  'credential assignment|(password|passwd|secret|token|api[_-]?key|auth[_-]?key)["'\'']?[[:space:]]*[:=][[:space:]]*["'\'']?[A-Za-z0-9+/_.~-]{16,}'
+)
+
+findings=0
+report() {
+  printf 'pre-commit: %s: %s\n' "$1" "$2" >&2
+  findings=$((findings + 1))
+}
+
+while IFS= read -r -d '' path; do
+  if [[ "$path" =~ $FORBIDDEN_NAMES ]] && ! [[ "$path" =~ $ALLOWED_NAMES ]]; then
+    report "$path" "file name looks like a secret or key file"
+  fi
+done < <(git ls-files --cached -z)
+
+for entry in "${PATTERNS[@]}"; do
+  kind="${entry%%|*}"
+  regex="${entry#*|}"
+  while IFS= read -r match; do
+    [ -n "$match" ] || continue
+    location="${match%%:*}"
+    rest="${match#*:}"
+    line="${rest%%:*}"
+    content="${rest#*:}"
+    [[ "$content" == *"$ALLOW_MARKER"* ]] && continue
+    report "$location:$line" "$kind"
+  done < <(git grep --cached -n -I -i -E -e "$regex" 2>/dev/null || true)
+done
+
+while IFS= read -r match; do
+  [ -n "$match" ] || continue
+  location="${match%%:*}"
+  rest="${match#*:}"
+  line="${rest%%:*}"
+  content="${rest#*:}"
+  [[ "$content" == *"$ALLOW_MARKER"* ]] && continue
+  while IFS= read -r address; do
+    if ! [[ "$address" =~ $ALLOWED_EMAIL_DOMAINS ]]; then
+      report "$location:$line" "email address (customer data must not be committed)"
+      break
+    fi
+  done < <(printf '%s\n' "$content" | grep -oE "$EMAIL" | tr '[:upper:]' '[:lower:]')
+done < <(git grep --cached -n -I -E -e "$EMAIL" 2>/dev/null || true)
+
+if [ "$findings" -gt 0 ]; then
+  printf 'pre-commit: blocked: %d possible secret(s) or personal data. Secrets live on the central server, never here.\n' "$findings" >&2
+  printf 'pre-commit: unstage them (git restore --staged <file>) or, for a deliberate false positive, add "%s" to the line.\n' "$ALLOW_MARKER" >&2
+  exit 1
+fi

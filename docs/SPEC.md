@@ -64,7 +64,7 @@ The private showcase: catalog and floor-plan configurator per customer.
 | Encrypted backups with restic and their restore procedure | `host/copias/` |
 | Alerts, dashboards and notification format | `victoriametrics/`, `grafana/`, `host/notificador/` |
 | Server health checks | `host/deckard-salud/`, `host/latido/` |
-| Commit hook against secrets | `.githooks/pre-commit` |
+| The idea of a commit hook against secrets (rewritten here as `.githooks/pre-commit`) | homelab `.githooks/pre-commit` |
 | Per-customer configurations and role model | `motica-web` |
 
 | Not reused | Why |
@@ -399,7 +399,10 @@ installer never touches and that travels in the backups.
 - **The central server is the most sensitive piece**: it reaches every home. Access with a second
   factor, as few people as possible, its own backups and a record of who enters where.
 - **Secrets do not go in the repo.** They live encrypted on the central server and the home
-  receives them at enrollment. The repo will carry a hook that blocks secrets, like the homelab's.
+  receives them at enrollment. `.githooks/pre-commit` blocks commits whose files contain private
+  keys, tokens, credential assignments, WireGuard keys, key files or email addresses (enable it with
+  `git config core.hooksPath .githooks`; tested by `tests/secret-filter.sh`). It is a local hook and
+  can be skipped with `--no-verify`: it stops accidents, not someone determined.
 - **Each home has its own keys** for the tunnel, the backups and Home Assistant. Losing a mini PC
   compromises that home and no other; its access is revoked on the central server.
 - **Personal data.** Entering a home remotely and storing its data in the cloud requires the
@@ -410,6 +413,7 @@ installer never touches and that travels in the backups.
 ```
 motica/
 ├── docs/            spec and decisions
+├── .githooks/       commit hook that blocks secrets
 ├── installer/       the button and what installs each piece of the home
 ├── base/            shared Home Assistant and Zigbee2MQTT configuration
 ├── manifest/        manifest schema and an example customer
@@ -418,7 +422,7 @@ motica/
 └── tests/           tests that run on a clean Debian
 ```
 
-Today `docs/`, `tests/`, `installer/` and `versions.yml` exist. The rest is created in the phase
+Today `docs/`, `.githooks/`, `tests/`, `installer/` and `versions.yml` exist. The rest is created in the phase
 that needs it.
 
 ## Risks and assumptions to validate
