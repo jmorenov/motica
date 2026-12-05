@@ -149,12 +149,12 @@ flash_macos() {
   local info
   info="$(diskutil info "$disk_id" 2>/dev/null)" || die "Disk not found: $disk_id"
 
-  local whole virtual location protocol readonly media_name disk_size
+  local whole virtual location protocol read_only media_name disk_size
   whole="$(macos_field "$info" "Whole")"
   virtual="$(macos_field "$info" "Virtual")"
   location="$(macos_field "$info" "Device Location")"
   protocol="$(macos_field "$info" "Protocol")"
-  readonly="$(macos_field "$info" "Media Read-Only")"
+  read_only="$(macos_field "$info" "Media Read-Only")"
   media_name="$(macos_field "$info" "Device / Media Name")"
   disk_size="$(macos_field "$info" "Disk Size")"
 
@@ -162,7 +162,7 @@ flash_macos() {
   [ "$virtual" = "No" ] || die "Refusing $disk_id: virtual disk (Virtual=$virtual)."
   [ "$location" = "External" ] || die "Refusing $disk_id: not external (Device Location=$location)."
   [ "$protocol" = "USB" ] || die "Refusing $disk_id: protocol is $protocol, expected USB."
-  [ "$readonly" = "No" ] || die "Refusing $disk_id: media is read-only."
+  [ "$read_only" = "No" ] || die "Refusing $disk_id: media is read-only."
 
   log "Target validated: /dev/${disk_id} (${media_name}, ${disk_size}, ${protocol}, ${location})"
   diskutil list "/dev/${disk_id}"
