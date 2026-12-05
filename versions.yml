@@ -14,3 +14,13 @@ pnpm_sha256: "c332207e738f84b7ccf95d5f21f6fdf10b0dc5b133f0a349834a26fd17abacd8" 
 zigbee2mqtt: "2.14.4"
 zigbee2mqtt_commit: "11eb3b11ecf942e1668ffefa250dc039734e30c6"   # commit of tag 2.14.4
 mosquitto: "debian"
+# Optional remote access (installer --tailscale): installed from the official apt repository
+# pkgs.tailscale.com, whose package signing key must match this fingerprint (primary key, see
+# https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg).
+tailscale: "1.106.4"
+tailscale_key_fingerprint: "2596A99EAAB33821893C0A79458CA832957F5868"
+# Optional customer access by browser (installer --cloudflare-tunnel-token-file): cloudflared from the
+# official apt repository pkg.cloudflare.com, whose package signing key must match this fingerprint
+# (primary key of https://pkg.cloudflare.com/cloudflare-main.gpg).
+cloudflared: "2026.12.0"
+cloudflared_key_fingerprint: "CC94B39C77AE7342A68B89628A682D308D4E5E73"

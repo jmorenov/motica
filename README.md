@@ -53,6 +53,14 @@ docker run --rm --platform linux/amd64 --cap-add NET_ADMIN -v "$PWD:/repo:ro" de
 - `provision.sh` under macOS conditions: a `$TMPDIR` longer than the socket path limit, `bsdtar` (macOS
   metadata left out of the upload), a non-default `--ssh-key` / `MOTICA_SSH_OPTS`, and ssh's own error shown
   (without blaming the key) when the connection is refused.
+- Remote access: nothing changes without the options; with `--tailscale` (the real package is
+  installed, its binary replaced by a stub) and the Cloudflare Tunnel (the real `cloudflared`
+  package): pinned versions from signed repositories with verified key fingerprints, the firewall
+  rules, root-only token, own `cloudflared` account and hardened unit, flags accepted by the real
+  binary, Home Assistant proxy settings and `external_url` (its config check passes), a bounded
+  login wait, idempotent re-runs, an already logged-in node left alone, and secrets (auth key, token)
+  never in an ssh command line or a log. The start and readiness check of `cloudflared` is
+  exercised with simulated systemd and a simulated ready endpoint.
 - `motica-svc` has a system UID, no login shell and no `sudo`, runs both units and owns the service
   files; the admin `motica` owns none of them, and Node.js is owned by root.
 - uv, Node.js, pnpm and Zigbee2MQTT match `versions.yml` (downloads are SHA-256 or commit verified).
@@ -68,7 +76,9 @@ docker run --rm --platform linux/amd64 --cap-add NET_ADMIN -v "$PWD:/repo:ro" de
 - A broken Home Assistant configuration makes the installer fail with the checker's output; a later
   run does not rewrite the MQTT entry Home Assistant already uses.
 
-It does **not** cover: services running under `systemd` as PID 1 (the container has no systemd, so
+It does **not** cover a real Tailscale login or a real Cloudflare Tunnel connection (no accounts in
+the test), browsers or MFA, or the firewall seen from another machine. It also does not cover:
+services running under `systemd` as PID 1 (the container has no systemd, so
 units are written and verified but not started, and restart backoff is not exercised), the
 firewall seen from another machine on the LAN, a physical Zigbee coordinator (network or USB) and
 pairing, or real mini PC hardware.
@@ -157,3 +167,73 @@ ssh -L 8080:127.0.0.1:8080 motica@<mini-pc-ip>
 sudo cat /etc/motica/secrets/zigbee2mqtt-frontend-token   # in that SSH session
 # then browse to http://localhost:8080
 ```
+
+## Remote access (optional)
+
+Two opt-in options, each remembered by later runs. A home with neither is reachable only on its
+local network. No inbound port is opened for either: both dial out.
+
+- **Tailscale: maintenance access for the Motica team.** Customers never install anything.
+- **Cloudflare Tunnel: access for the customer, in a browser,** on a subdomain of their own.
+  Cloudflare terminates TLS, so it can read this traffic. The alternative that avoids it (a VPS of
+  ours with WireGuard and SNI passthrough) is described in `docs/SPEC.md` and not built yet.
+
+### Tailscale (team)
+
+```bash
+# Interactive: prints a login URL (open it within 3 minutes). If you miss it, run the same command again.
+./installer/provision.sh --host <mini-pc-ip> --tailscale
+
+# Unattended, with an auth key from the Tailscale admin console (uploaded over ssh, used once, deleted):
+./installer/provision.sh --host <mini-pc-ip> --tailscale --tailscale-authkey-file ~/tskey.txt
+```
+
+The package is installed from the official `pkgs.tailscale.com` apt repository, with its signing key
+checked against the fingerprint in `versions.yml`. The node takes the host name, and Tailscale SSH,
+exit node, subnet routes and DNS changes stay off. The firewall lets `tailscale0` reach only SSH and
+Home Assistant, and opens UDP 41641 for direct connections. The installer ends by printing the
+Tailscale IP, the MagicDNS name and `http://<name>:8123`. In the Tailscale admin console, disable key
+expiry for the homes, and write an access policy so that only the team reaches the homes and homes do
+not reach each other.
+
+### Cloudflare Tunnel (customer)
+
+The tunnel is created in Cloudflare; the installer only receives its token.
+
+1. In Cloudflare, add the domain's zone (for example `motica.es`) if it is not there yet.
+2. Open **Zero Trust > Networks > Tunnels > Create a tunnel**, choose **Cloudflared**, name it after
+   the customer and copy the **token** from the install command it shows (the long string after
+   `--token`; ignore the rest). Save it in a file on your computer, for example `~/cf-token.txt`, and
+   do not paste it anywhere else.
+3. In the tunnel's **Public Hostname** tab add a hostname: subdomain `customer`, domain `motica.es`,
+   service type **HTTP**, URL `localhost:8123`.
+   The hostname must be **directly under the zone** (`customer.motica.es`). Cloudflare's free universal
+   certificate covers `*.motica.es` but not deeper names such as `customer.motica.vicioman.com`, which
+   browsers would reject.
+4. Provision the mini PC with the token (uploaded over ssh, stored root-only on the box, deleted
+   from the upload):
+
+```bash
+./installer/provision.sh --host <mini-pc-ip> \
+  --cloudflare-tunnel-token-file ~/cf-token.txt --public-hostname customer.motica.es
+```
+
+The installer installs `cloudflared` from the official `pkg.cloudflare.com` apt repository (key
+fingerprint pinned), runs the tunnel as the systemd service `motica-cloudflared` under its own account
+`cloudflared`, waits until it connects, and checks `https://customer.motica.es` (a warning tells you
+if the Public Hostname is missing). Home Assistant is configured for the proxy: it trusts
+`X-Forwarded-For` only from `127.0.0.1`/`::1`, bans an IP after 5 failed logins, and uses
+`https://customer.motica.es` as its external URL. The Zigbee2MQTT frontend is never published.
+
+Home Assistant is then on the Internet: **turn on multi-factor authentication (TOTP) for every Home
+Assistant user** (profile page > Multi-factor Authentication Modules), and use strong passwords.
+
+For the BMAX pilot, with both options, run:
+
+```bash
+./installer/provision.sh --host 192.168.0.50 --ssh-key ~/.ssh/id_jmorenov \
+  --tailscale --cloudflare-tunnel-token-file ~/cf-token.txt --public-hostname <customer>.<zone>
+```
+
+Removing an option is manual for now (stop and disable the unit or `tailscaled`, remove the package
+and the matching line in `/etc/motica/remote-access.env`).

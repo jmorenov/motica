@@ -15,6 +15,10 @@ ZIGBEE_PORT=""
 ZIGBEE_ADAPTER=""
 ZIGBEE_CHANNEL=""
 SSH_KEY=""
+TAILSCALE="0"
+TAILSCALE_AUTHKEY_FILE=""
+CLOUDFLARE_TOKEN_FILE=""
+PUBLIC_HOSTNAME=""
 
 usage() {
   cat <<'EOF'
@@ -30,7 +34,19 @@ Options:
   --zigbee-port <port>     Coordinator: tcp://<ip>:6638 (network) or /dev/serial/by-id/<id> (USB)
   --zigbee-adapter <name>  Zigbee2MQTT adapter driver (default on the target: ember)
   --zigbee-channel <num>   Zigbee channel 11-26, used only when the network is created (default: 20)
+  --tailscale              Set up Tailscale for maintenance access by the Motica team (opt-in).
+                           Without --tailscale-authkey-file a login URL is printed for you to open.
+  --tailscale-authkey-file <path>
+                           Local file with a Tailscale auth key, used once and deleted on the mini PC.
+                           Needs --tailscale (or Tailscale set up by an earlier run).
+  --cloudflare-tunnel-token-file <path>
+                           Local file with the token of a remotely-managed Cloudflare Tunnel: customer
+                           access by browser (opt-in). Stored root-only on the mini PC.
+  --public-hostname <fqdn> The tunnel's public hostname (e.g. customer.example.com), Home Assistant's
+                           external_url. Requires the tunnel.
   -h, --help               Show this help
+
+Secret files are uploaded over ssh's stdin, never on a command line, and deleted on the mini PC.
 
 Extra ssh options can be passed in the MOTICA_SSH_OPTS environment variable (split on spaces), e.g.
   MOTICA_SSH_OPTS="-o IdentityFile=~/.ssh/id_work -o IdentitiesOnly=yes"
@@ -70,6 +86,25 @@ while [ "$#" -gt 0 ]; do
       SSH_KEY="$2"
       shift 2
       ;;
+    --tailscale)
+      TAILSCALE="1"
+      shift
+      ;;
+    --tailscale-authkey-file)
+      [ "$#" -ge 2 ] || die "--tailscale-authkey-file requires a value"
+      TAILSCALE_AUTHKEY_FILE="$2"
+      shift 2
+      ;;
+    --cloudflare-tunnel-token-file)
+      [ "$#" -ge 2 ] || die "--cloudflare-tunnel-token-file requires a value"
+      CLOUDFLARE_TOKEN_FILE="$2"
+      shift 2
+      ;;
+    --public-hostname)
+      [ "$#" -ge 2 ] || die "--public-hostname requires a value"
+      PUBLIC_HOSTNAME="$2"
+      shift 2
+      ;;
     --zigbee-port)
       [ "$#" -ge 2 ] || die "--zigbee-port requires a value"
       ZIGBEE_PORT="$2"
@@ -101,10 +136,33 @@ done
 [ -r "$REPO_ROOT/versions.yml" ] || die "Missing $REPO_ROOT/versions.yml"
 [ -r "$REPO_ROOT/installer/install-home.sh" ] || die "Missing $REPO_ROOT/installer/install-home.sh"
 
+# Checks a local secret file before anything is sent.
+require_secret_file() {
+  local option="$1" file="$2"
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    die "$option: file not found or not readable: $file"
+  fi
+  [ -s "$file" ] || die "$option: file is empty: $file"
+}
+
+if [ -n "$TAILSCALE_AUTHKEY_FILE" ]; then
+  TAILSCALE_AUTHKEY_FILE="${TAILSCALE_AUTHKEY_FILE/#\~/$HOME}"
+  require_secret_file --tailscale-authkey-file "$TAILSCALE_AUTHKEY_FILE"
+fi
+if [ -n "$CLOUDFLARE_TOKEN_FILE" ]; then
+  CLOUDFLARE_TOKEN_FILE="${CLOUDFLARE_TOKEN_FILE/#\~/$HOME}"
+  require_secret_file --cloudflare-tunnel-token-file "$CLOUDFLARE_TOKEN_FILE"
+fi
+if [ -n "$PUBLIC_HOSTNAME" ] && [ -z "$CLOUDFLARE_TOKEN_FILE" ]; then
+  log "--public-hostname without a token file: it only takes effect on a box whose tunnel was set up earlier."
+fi
+
 REMOTE_ARGS=(--admin-user "$SSH_USER")
 [ -z "$ZIGBEE_PORT" ] || REMOTE_ARGS+=(--zigbee-port "$ZIGBEE_PORT")
 [ -z "$ZIGBEE_ADAPTER" ] || REMOTE_ARGS+=(--zigbee-adapter "$ZIGBEE_ADAPTER")
 [ -z "$ZIGBEE_CHANNEL" ] || REMOTE_ARGS+=(--zigbee-channel "$ZIGBEE_CHANNEL")
+[ "$TAILSCALE" != "1" ] || REMOTE_ARGS+=(--tailscale)
+[ -z "$PUBLIC_HOSTNAME" ] || REMOTE_ARGS+=(--public-hostname "$PUBLIC_HOSTNAME")
 
 # Always under /tmp, never $TMPDIR: on macOS that is /var/folders/.../T/ and a control socket path
 # over about 100 bytes makes ssh fail ("ControlPath too long").
@@ -116,7 +174,12 @@ SSH_OPTS=(
   -o "ControlPath=$CONTROL_DIR/%C"
   -o ControlPersist=600
 )
+REMOTE_DIR=""
 cleanup() {
+  if [ -n "$REMOTE_DIR" ]; then
+    # shellcheck disable=SC2029
+    ssh "${SSH_OPTS[@]}" "$TARGET" "rm -rf $(printf '%q' "$REMOTE_DIR")" >/dev/null 2>&1 || true
+  fi
   ssh "${SSH_OPTS[@]}" -O exit "$TARGET" >/dev/null 2>&1 || true
   rm -rf "$CONTROL_DIR"
 }
@@ -165,6 +228,24 @@ log "Uploading installer to ${TARGET_HOST}:${REMOTE_DIR}..."
 # shellcheck disable=SC2029  # remote paths are quoted locally on purpose
 tar ${TAR_OPTS[@]+"${TAR_OPTS[@]}"} -czf - -C "$REPO_ROOT" versions.yml installer/install-home.sh | \
   ssh "${SSH_OPTS[@]}" "$TARGET" "tar -xzf - -C $(printf '%q' "$REMOTE_DIR")"
+
+# Secrets travel on ssh's stdin into 0600 files inside the 0700 work directory: they are never part
+# of a command line, so they cannot show up in ps, shell history or sudo/auth logs. The installer
+# deletes them after use, and the cleanup below removes the whole directory anyway.
+upload_secret() {
+  local local_file="$1" remote_name="$2"
+  # shellcheck disable=SC2029
+  ssh "${SSH_OPTS[@]}" "$TARGET" "umask 077 && cat > $(printf '%q' "$REMOTE_DIR/$remote_name")" <"$local_file" \
+    || die "Could not upload $remote_name to ${TARGET_HOST}."
+}
+if [ -n "$TAILSCALE_AUTHKEY_FILE" ]; then
+  upload_secret "$TAILSCALE_AUTHKEY_FILE" tailscale-authkey
+  REMOTE_ARGS+=(--tailscale-authkey-file "$REMOTE_DIR/tailscale-authkey")
+fi
+if [ -n "$CLOUDFLARE_TOKEN_FILE" ]; then
+  upload_secret "$CLOUDFLARE_TOKEN_FILE" cloudflare-tunnel-token
+  REMOTE_ARGS+=(--cloudflare-tunnel-token-file "$REMOTE_DIR/cloudflare-tunnel-token")
+fi
 
 REMOTE_CMD="sudo bash $(printf '%q' "$REMOTE_DIR/installer/install-home.sh") --versions $(printf '%q' "$REMOTE_DIR/versions.yml") $(printf '%q ' "${REMOTE_ARGS[@]}")
 status=\$?

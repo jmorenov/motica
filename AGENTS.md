@@ -15,8 +15,11 @@ come in later phases. Read [`docs/SPEC.md`](docs/SPEC.md) before changing anythi
 decisions, the architecture, the open questions and the phases.
 
 Settled: Debian 13 + Home Assistant Core (not Home Assistant OS), Zigbee2MQTT + Mosquitto, network
-or USB Zigbee coordinator. **Open: remote access** (WireGuard vs Tailscale/Headscale); do not
-implement it until the spec says it is decided.
+or USB Zigbee coordinator. Remote access, decided on 2026-12-05 for the pilot: **Tailscale for the
+Motica team only** (maintenance; customers install nothing) and **Cloudflare Tunnel for the
+customer** (browser, one subdomain per customer). Both are opt-in installer options. Not built, and
+not to be built before the spec says so: our own VPS with WireGuard and SNI passthrough (the way out
+if Cloudflare terminating TLS becomes a problem) and Headscale.
 
 ## Language: everything in English
 
@@ -57,6 +60,9 @@ If you find Spanish anywhere else, translate it as part of your change.
   what to do; never exit silently.
 - **Services never run as the admin.** Home Assistant and Zigbee2MQTT run as the system account
   `motica-svc`; `motica` is the admin login (key-only SSH + `sudo`). Do not merge the two.
+- **Remote access secrets are never command-line arguments.** Tailscale auth keys and the
+  Cloudflare tunnel token are uploaded over ssh's stdin, used once or stored `0600 root`, and
+  never printed. `cloudflared` runs as its own system account, not `motica-svc` and not root.
 - **Nothing listens on the network without authentication.** Inbound ports are closed by the
   firewall except SSH (keys only) and Home Assistant from the local network.
 
@@ -87,3 +93,6 @@ If you find Spanish anywhere else, translate it as part of your change.
 | Generated secrets (root and `motica-svc` only) | `/etc/motica/secrets/` |
 | systemd units | `motica-homeassistant.service`, `motica-zigbee2mqtt.service`, `mosquitto.service` |
 | Firewall and SSH hardening | `/etc/nftables.conf`, `/etc/ssh/sshd_config.d/10-motica.conf` |
+| Remote access options remembered across runs | `/etc/motica/remote-access.env` |
+| Cloudflare Tunnel (own system account `cloudflared`, token root-only) | `motica-cloudflared.service`, `/etc/motica/secrets/cloudflared-token` |
+| Home Assistant core settings and tunnel settings (rewritten on every run) | `/var/lib/motica/homeassistant/motica_core.yaml`, `generated/motica_remote.yaml` |

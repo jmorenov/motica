@@ -14,6 +14,10 @@
 #   - Zigbee2MQTT settings (frontend on localhost with a token) and exit without a coordinator
 #   - systemd units (restart backoff) validated with systemd-analyze
 #   - a broken Home Assistant configuration makes the installer fail loudly
+#   - remote access: nothing changes without the options; with --tailscale (stubbed binary) and the
+#     Cloudflare Tunnel (real cloudflared package): pinned and verified apt repositories, firewall,
+#     root-only token, own account, Home Assistant http settings, idempotent re-runs, secrets never
+#     on a command line
 #
 # Run from the repository root (NET_ADMIN lets the installer load its nftables firewall):
 #   docker run --rm --platform linux/amd64 --cap-add NET_ADMIN -v "$PWD:/repo:ro" debian:13 \
@@ -226,6 +230,12 @@ ruleset="$(nft list table inet motica)"
 printf '%s\n' "$ruleset" | grep -q 'hook input priority filter; policy drop;' || fail "Input policy is not drop"
 printf '%s\n' "$ruleset" | grep -Eq 'tcp dport \{ 22, 8123 \}' || fail "SSH/Home Assistant rule missing"
 ! printf '%s\n' "$ruleset" | grep -q '8080' || fail "Firewall opens the Zigbee2MQTT frontend port"
+! printf '%s\n' "$ruleset" | grep -q 'tailscale0' || fail "Tailscale rules without --tailscale"
+[ ! -e /etc/motica/remote-access.env ] || fail "Remote access state without options"
+! dpkg-query -W tailscale cloudflared >/dev/null 2>&1 || fail "Remote access packages installed without options"
+! id cloudflared >/dev/null 2>&1 || fail "cloudflared account created without options"
+[ ! -e /etc/systemd/system/motica-cloudflared.service ] || fail "cloudflared unit without options"
+grep -qx 'flush ruleset' /etc/nftables.conf || fail "Firewall file changed without options"
 echo "Inbound drop by default; only SSH and Home Assistant from the LAN"
 
 step "systemd units"
@@ -354,6 +364,254 @@ done
 echo "Service files moved from the admin login to $SERVICE"
 printf '%s\n' "$out" | grep -q 'already connected to the local Mosquitto broker' \
   || fail "Re-run rewrote the MQTT config entry that Home Assistant already uses"
+
+step "Remote access guards fail before touching the system"
+printf 'not-a-token\n' >/tmp/bad-token
+expect_failure "auth key without --tailscale" "requires --tailscale" \
+  bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" --tailscale-authkey-file /tmp/bad-token
+expect_failure "invalid Cloudflare token" "is not valid" \
+  bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" --cloudflare-tunnel-token-file /tmp/bad-token
+expect_failure "public hostname without the tunnel" "--public-hostname needs the Cloudflare tunnel" \
+  bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" --public-hostname casa.example.com
+printf '%s' '{"a":"0123456789abcdef","t":"11111111-2222-3333-4444-555555555555","s":"c2VjcmV0LXNlY3JldC1zZWNyZXQ="}' | base64 -w0 >/tmp/cf-token
+expect_failure "invalid public hostname" "Invalid --public-hostname" \
+  bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" \
+    --cloudflare-tunnel-token-file /tmp/cf-token --public-hostname "Casa_Example"
+[ -s /tmp/cf-token ] || fail "A failed run deleted the token file"
+cf_token="$(cat /tmp/cf-token)"
+! [ -e /etc/motica/remote-access.env ] || fail "Guards wrote remote access state"
+
+step "Tailscale stub (the real package is installed, its binary is replaced by a stub)"
+fake_ts_state=/var/lib/fake-ts
+mkdir -p "$fake_ts_state"
+dpkg-divert --add --rename --divert /usr/bin/tailscale.real /usr/bin/tailscale >/dev/null
+cat >/usr/bin/tailscale <<'STUB'
+#!/usr/bin/env bash
+state=/var/lib/fake-ts
+echo "$*" >>"$state/calls.log"
+case "${1:-}" in
+  status)
+    if [ -f "$state/logged_in" ]; then
+      echo '{"BackendState":"Running","Self":{"DNSName":"mockbox.tail1234.ts.net.","TailscaleIPs":["100.64.0.7"]}}'
+    else
+      echo '{"BackendState":"NeedsLogin"}'
+    fi
+    ;;
+  up)
+    keyfile=""
+    for arg in "$@"; do
+      case "$arg" in --auth-key=file:*) keyfile="${arg#--auth-key=file:}" ;; esac
+    done
+    if [ -n "$keyfile" ]; then
+      key="$(cat "$keyfile")"
+      if [ "$key" = "tskey-auth-kTESTvalidvalidvalid-0123456789" ]; then touch "$state/logged_in"; exit 0; fi
+      echo "backend error: invalid key: $key" >&2
+      exit 1
+    fi
+    [ ! -f "$state/logged_in" ] || exit 0
+    printf '\nTo authenticate, visit:\n\n\thttps://login.tailscale.com/a/mocklogin1234\n\n' >&2
+    for _ in $(seq 1 300); do
+      if [ -f "$state/approve" ]; then touch "$state/logged_in"; exit 0; fi
+      sleep 1
+    done
+    exit 1
+    ;;
+  ip) echo 100.64.0.7 ;;
+  version) echo 1.106.4 ;;
+esac
+STUB
+chmod 0755 /usr/bin/tailscale
+
+# A configuration.yaml as earlier installers wrote it (core settings inline, no motica_core.yaml).
+ha_dir=/var/lib/motica/homeassistant
+sed -i 's|^homeassistant: !include motica_core.yaml$|homeassistant:\n  packages: !include_dir_named generated|' "$ha_dir/configuration.yaml"
+rm -f "$ha_dir/motica_core.yaml"
+grep -qx '  packages: !include_dir_named generated' "$ha_dir/configuration.yaml" || fail "Could not recreate a legacy configuration.yaml"
+
+step "Tailscale and Cloudflare Tunnel, first run (login left pending)"
+nft_before="$(sha /etc/nftables.conf)"
+MOTICA_TAILSCALE_LOGIN_TIMEOUT=6 bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" \
+  --tailscale --cloudflare-tunnel-token-file /tmp/cf-token --public-hostname casa.example.com \
+  2>&1 | tee /tmp/remote-run1.log
+grep -q 'TAILSCALE LOGIN: open this URL' /tmp/remote-run1.log || fail "No clear login banner"
+grep -q 'https://login.tailscale.com/a/mocklogin1234' /tmp/remote-run1.log || fail "Login URL not shown"
+grep -q 'Tailscale is NOT connected yet' /tmp/remote-run1.log || fail "Pending login not reported"
+grep -q 'Home installation complete\|home installation complete' /tmp/remote-run1.log || fail "Installer did not finish with a pending login"
+! grep -qF -- "$cf_token" /tmp/remote-run1.log || fail "The Cloudflare token was printed"
+[ ! -e /tmp/cf-token ] || fail "The Cloudflare token file was not deleted after use"
+printf '%s' "$cf_token" >/tmp/cf-token
+
+[ "$(dpkg-query -W -f='${Version}' tailscale)" = "$(pin tailscale)" ] || fail "Tailscale is not the pinned version"
+[ "$(dpkg-query -W -f='${Version}' cloudflared)" = "$(pin cloudflared)" ] || fail "cloudflared is not the pinned version"
+for pair in "/usr/share/keyrings/tailscale-archive-keyring.gpg:tailscale_key_fingerprint" \
+  "/usr/share/keyrings/cloudflare-main.gpg:cloudflared_key_fingerprint"; do
+  keyring="${pair%%:*}"
+  [ "$(gpg --show-keys --with-colons "$keyring" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')" = "$(pin "${pair#*:}")" ] \
+    || fail "$keyring does not hold the pinned key"
+done
+grep -qx 'deb \[signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg\] https://pkgs.tailscale.com/stable/debian trixie main' \
+  /etc/apt/sources.list.d/tailscale.list || fail "Tailscale sources line"
+grep -qx 'deb \[signed-by=/usr/share/keyrings/cloudflare-main.gpg\] https://pkg.cloudflare.com/cloudflared any main' \
+  /etc/apt/sources.list.d/cloudflared.list || fail "Cloudflare sources line"
+echo "Pinned versions installed from signed repositories; key fingerprints match"
+
+grep -qx 'TAILSCALE=1' /etc/motica/remote-access.env || fail "Tailscale not remembered"
+grep -qx 'CLOUDFLARE_TUNNEL=1' /etc/motica/remote-access.env || fail "Tunnel not remembered"
+grep -qx 'PUBLIC_HOSTNAME=casa.example.com' /etc/motica/remote-access.env || fail "Hostname not remembered"
+ruleset="$(nft list table inet motica)"
+printf '%s\n' "$ruleset" | grep -q 'iifname "tailscale0" tcp dport { 22, 8123 } accept' || fail "No SSH/HA rule on tailscale0"
+printf '%s\n' "$ruleset" | grep -q 'udp dport 41641 accept' || fail "UDP 41641 not open"
+printf '%s\n' "$ruleset" | grep -q 'policy drop' || fail "Input policy is no longer drop"
+! printf '%s\n' "$ruleset" | grep -q '8080' || fail "Firewall opens the Zigbee2MQTT frontend port"
+! printf '%s\n' "$ruleset" | grep -q '7844' || fail "Firewall opens an inbound port for cloudflared"
+[ "$nft_before" != "$(sha /etc/nftables.conf)" ] || fail "Firewall did not change with --tailscale"
+grep -qx 'ZIGBEE2MQTT_CONFIG_FRONTEND_HOST=127.0.0.1' /etc/motica/secrets/zigbee2mqtt.env || fail "Frontend left localhost"
+echo "Firewall: tailscale0 gets SSH and Home Assistant, UDP 41641 is open, nothing else new"
+
+grep -q -- '--ssh=false' /var/lib/fake-ts/calls.log || fail "Tailscale SSH not disabled"
+grep -q -- '--accept-dns=false' /var/lib/fake-ts/calls.log || fail "Tailscale would change the DNS"
+grep -q -- '--advertise-exit-node=false' /var/lib/fake-ts/calls.log || fail "Exit node not disabled"
+grep -q -- "--hostname=$(hostname -s)" /var/lib/fake-ts/calls.log || fail "Tailscale hostname is not the host name"
+! grep -q -- '--advertise-routes=[0-9]' /var/lib/fake-ts/calls.log || fail "Subnet routes advertised"
+
+secret=/etc/motica/secrets/cloudflared-token
+[ "$(stat -c '%a %U %G' "$secret")" = "600 root root" ] || fail "$secret must be 0600 root:root"
+[ "$(cat "$secret")" = "$cf_token" ] || fail "Stored token differs from the one given"
+[ "$(getent passwd cloudflared | cut -d: -f7)" = /usr/sbin/nologin ] || fail "cloudflared has a login shell"
+[ "$(id -u cloudflared)" -lt 1000 ] || fail "cloudflared is not a system account"
+[ "$(id -u cloudflared)" != "$(id -u "$SERVICE")" ] || fail "cloudflared shares the Home Assistant account"
+! id -nG cloudflared | tr ' ' '\n' | grep -qx "$SERVICE" || fail "cloudflared is in the $SERVICE group"
+unit=/etc/systemd/system/motica-cloudflared.service
+grep -qx 'User=cloudflared' "$unit" || fail "cloudflared unit user"
+grep -qx "LoadCredential=tunnel-token:$secret" "$unit" || fail "cloudflared does not load its token as a credential"
+grep -q -- '--token-file %d/tunnel-token' "$unit" || fail "cloudflared does not read the token from a file"
+! grep -qF -- "$cf_token" "$unit" || fail "The token is in the unit file"
+grep -qx 'StartLimitIntervalSec=0' "$unit" || fail "cloudflared gives up restarting"
+grep -qx 'NoNewPrivileges=true' "$unit" || fail "cloudflared unit is not hardened"
+systemd-analyze verify "$unit"
+# The flags of the unit must be understood by the real binary (it fails on the missing token file).
+probe="$(runuser -u cloudflared -- timeout 30 /usr/bin/cloudflared --no-autoupdate tunnel --metrics 127.0.0.1:20241 run --token-file /nonexistent 2>&1 || true)"
+! printf '%s\n' "$probe" | grep -qiE 'flag provided but not defined|incorrect usage|unknown flag' || { printf '%s\n' "$probe"; fail "cloudflared does not accept the unit's flags"; }
+echo "cloudflared: root-only token via LoadCredential, own nologin account, hardened unit, flags accepted"
+
+cat /var/lib/motica/homeassistant/motica_core.yaml
+grep -qx 'homeassistant: !include motica_core.yaml' /var/lib/motica/homeassistant/configuration.yaml || fail "Core settings not moved to motica_core.yaml"
+grep -qx 'external_url: "https://casa.example.com"' /var/lib/motica/homeassistant/motica_core.yaml || fail "external_url missing"
+[ -f /var/lib/motica/homeassistant/configuration.yaml.before-motica-core ] || fail "No backup of the old configuration.yaml"
+remote_yaml=/var/lib/motica/homeassistant/generated/motica_remote.yaml
+for line in 'use_x_forwarded_for: true' '- 127.0.0.1' '- "::1"' 'ip_ban_enabled: true' 'login_attempts_threshold: 5'; do
+  grep -qF -- "$line" "$remote_yaml" || fail "Home Assistant http setting missing: $line"
+done
+echo "Home Assistant: trusted proxies, IP bans and external_url configured (its config check passed)"
+
+# A configuration.yaml edited by hand is never rewritten: the installer warns instead.
+edited_dir="$(mktemp -d)"
+cp "$ha_dir/configuration.yaml.before-motica-core" "$edited_dir/configuration.yaml"
+printf 'logger:\n  default: warning\n' >>"$edited_dir/configuration.yaml"
+edited_sum="$(sha "$edited_dir/configuration.yaml")"
+# shellcheck disable=SC1090,SC2034,SC2317
+out="$(source "$INSTALLER"; HA_CONFIG_DIR="$edited_dir"; PUBLIC_HOSTNAME=casa.example.com; configure_homeassistant_core "$edited_dir/configuration.yaml" 2>&1)"
+printf '%s\n' "$out" | grep -q 'has local changes, so external_url' || fail "No warning for a hand-edited configuration.yaml"
+[ "$edited_sum" = "$(sha "$edited_dir/configuration.yaml")" ] || fail "A hand-edited configuration.yaml was rewritten"
+[ ! -e "$edited_dir/motica_core.yaml" ] || fail "motica_core.yaml written next to a configuration that does not include it"
+echo "Hand-edited configuration.yaml left alone with a warning"
+
+step "Second run: login completed, remembered options, nothing regenerated"
+touch /var/lib/fake-ts/approve
+files_remote=(
+  /etc/motica/remote-access.env /etc/nftables.conf "$secret" "$unit" "$remote_yaml"
+  /var/lib/motica/homeassistant/motica_core.yaml /var/lib/motica/homeassistant/configuration.yaml
+  /etc/apt/sources.list.d/tailscale.list /etc/apt/sources.list.d/cloudflared.list
+  /var/lib/motica/homeassistant/.storage/core.config_entries
+)
+declare -A remote_before
+for f in "${files_remote[@]}"; do remote_before[$f]="$(sha "$f")"; done
+printf '%s' "$cf_token" >/tmp/cf-token
+# Neither --tailscale nor --public-hostname: both are remembered.
+bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" \
+  --cloudflare-tunnel-token-file /tmp/cf-token 2>&1 | tee /tmp/remote-run2.log
+grep -q 'Tailscale was enabled by an earlier run' /tmp/remote-run2.log || fail "Tailscale option not remembered"
+grep -q 'Tailscale is connected' /tmp/remote-run2.log || fail "Login not completed on re-run"
+grep -q 'Tailscale IP:    100.64.0.7' /tmp/remote-run2.log || fail "Tailscale IP not shown"
+grep -q 'MagicDNS name:   mockbox.tail1234.ts.net' /tmp/remote-run2.log || fail "MagicDNS name not shown"
+grep -q 'Home Assistant:  http://mockbox.tail1234.ts.net:8123' /tmp/remote-run2.log || fail "Home Assistant URL not shown"
+grep -q 'already installed' /tmp/remote-run2.log || fail "Packages were reinstalled"
+for f in "${files_remote[@]}"; do
+  [ "${remote_before[$f]}" = "$(sha "$f")" ] || fail "$f changed on the second run"
+done
+echo "Second run left firewall, token, units, Home Assistant files and sources unchanged"
+
+step "Already logged in: no new authentication, key file deleted"
+ups_before="$(grep -c '^up ' /var/lib/fake-ts/calls.log)"
+printf 'tskey-auth-kTESTvalidvalidvalid-0123456789' >/tmp/ts-key
+bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" --tailscale --tailscale-authkey-file /tmp/ts-key 2>&1 \
+  | tee /tmp/remote-run3.log
+grep -q 'already logged in; not authenticating again' /tmp/remote-run3.log || fail "Re-authenticated a logged-in node"
+[ "$ups_before" = "$(grep -c '^up ' /var/lib/fake-ts/calls.log)" ] || fail "tailscale up ran on a logged-in node"
+[ ! -e /tmp/ts-key ] || fail "Auth key file kept after use"
+
+step "Auth key login: invalid key is redacted, valid key logs in, key never on a command line"
+rm -f /var/lib/fake-ts/logged_in /var/lib/fake-ts/approve
+printf 'tskey-auth-kBADbadbadbadbad-0123456789' >/tmp/ts-key
+expect_failure "invalid auth key" "tailscale up with the auth key failed" \
+  bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" --tailscale-authkey-file /tmp/ts-key
+[ ! -e /tmp/ts-key ] || fail "Auth key file kept after a failed login"
+printf 'tskey-auth-kBADbadbadbadbad-0123456789' >/tmp/ts-key
+out="$(bash "$INSTALLER" --versions "$VERSIONS" --admin-user "$ADMIN" --tailscale-authkey-file /tmp/ts-key 2>&1 || true)"
+! printf '%s\n' "$out" | grep -qF 'kBADbadbadbad' || fail "The invalid auth key was printed"
+printf '%s\n' "$out" | grep -q 'tskey-REDACTED' || fail "Auth key not redacted in the error output"
+[ ! -e /tmp/ts-key ] || fail "Auth key file kept after a failed login"
+! grep -rqF 'kBADbadbadbad' /var/lib/fake-ts/calls.log || fail "Auth key reached a command line"
+
+# Through provision.sh: a recording ssh wrapper proves the key is never in argv.
+fake_ssh_bin=/tmp/fake-ssh-bin
+mkdir -p "$fake_ssh_bin"
+cat >"$fake_ssh_bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>/tmp/ssh-argv.log
+exec /usr/bin/ssh "$@"
+STUB
+chmod +x "$fake_ssh_bin/ssh"
+rm -f /tmp/ssh-argv.log /var/lib/fake-ts/logged_in
+printf 'tskey-auth-kTESTvalidvalidvalid-0123456789' >/tmp/ts-key
+printf '%s' "$cf_token" >/tmp/cf-token
+PATH="$fake_ssh_bin:$PATH" bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 \
+  --tailscale --tailscale-authkey-file /tmp/ts-key \
+  --cloudflare-tunnel-token-file /tmp/cf-token --public-hostname casa.example.com </dev/null 2>&1 | tee /tmp/remote-run4.log
+grep -q 'Tailscale is connected' /tmp/remote-run4.log || fail "Auth key login through provision.sh failed"
+! grep -qF 'kTESTvalidvalid' /tmp/ssh-argv.log || fail "The Tailscale auth key appeared in an ssh command line"
+! grep -qF -- "$cf_token" /tmp/ssh-argv.log || fail "The Cloudflare token appeared in an ssh command line"
+! grep -qF 'kTESTvalidvalid' /tmp/remote-run4.log || fail "The auth key was printed"
+grep -q -- '--tailscale-authkey-file' /tmp/ssh-argv.log || fail "provision.sh did not forward the auth key file"
+[ -e /tmp/ts-key ] || fail "provision.sh deleted the local key file"
+! compgen -G '/tmp/motica-install.*' >/dev/null || fail "provision.sh left secrets in /tmp on the target"
+echo "Secrets went over ssh stdin only and were removed from the target"
+
+step "cloudflared start and readiness (systemd and the tunnel's ready endpoint simulated)"
+mkdir -p /tmp/ready-dir
+printf 'ok' >/tmp/ready-dir/ready
+# shellcheck disable=SC1090,SC2034,SC2317
+(
+  source "$INSTALLER"
+  CLOUDFLARE=1
+  CLOUDFLARED_READY_TIMEOUT=4
+  systemd_running() { return 0; }
+  systemctl() { echo "systemctl $*" >>/tmp/systemctl.log; }
+  : >/tmp/systemctl.log
+  python3 -m http.server 20241 --bind 127.0.0.1 --directory /tmp/ready-dir >/dev/null 2>&1 &
+  server_pid=$!
+  sleep 1
+  start_cloudflared
+  [ "$CLOUDFLARE_CONNECTED" = "1" ] || exit 1
+  kill "$server_pid"
+  wait "$server_pid" 2>/dev/null || true
+) || fail "start_cloudflared failed against a ready tunnel"
+grep -q 'systemctl enable --quiet motica-cloudflared.service' /tmp/systemctl.log || fail "cloudflared not enabled"
+grep -q 'systemctl start motica-cloudflared.service' /tmp/systemctl.log || fail "cloudflared not started"
+# shellcheck disable=SC2016
+expect_failure "tunnel that never connects" "did not connect within 4 s" \
+  bash -c 'source "$1"; CLOUDFLARE=1; CLOUDFLARED_READY_TIMEOUT=4; systemd_running() { return 0; }; systemctl() { :; }; start_cloudflared' _ "$INSTALLER"
+
 pkill -x mosquitto 2>/dev/null || true
 pkill -x sshd 2>/dev/null || true
 echo "OK"

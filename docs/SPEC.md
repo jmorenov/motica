@@ -70,7 +70,7 @@ The private showcase: catalog and floor-plan configurator per customer.
 | Not reused | Why |
 |---|---|
 | Docker Compose, Traefik, Pi-hole | Requirement 2 and simplicity per home |
-| cloudflared | We do not want to depend on a provider to reach the homes (Tailscale/Headscale: see [Open questions](#open-questions)) |
+| Tailscale and cloudflared as the *only* way in, with no alternative | Both depend on a provider. They are the pilot's choice (see [Remote access](#remote-access)); the own-VPS WireGuard design below stays as the way out |
 | Node-RED flows | Hard to parameterize per customer; their logic is ported to Home Assistant |
 | The OpenCode and Viciomapp workflow | Tied to one person's server |
 | Hard-coded domain, IP and names | Each home gets them from its manifest |
@@ -90,7 +90,8 @@ The private showcase: catalog and floor-plan configurator per customer.
 | Downloads | Every piece pinned in `versions.yml` and verified (SHA-256 or git commit) before use | `curl \| sh`, unpinned versions |
 | Host firewall | nftables, inbound closed except SSH and Home Assistant from the local network | No firewall |
 | Automations | Home Assistant only: YAML packages and blueprints | Node-RED |
-| Remote access | **Not decided** (reopened by the owner on 2026-12-05): see [Open questions](#open-questions). Nothing is implemented until it is | Cloudflare Tunnel, NetBird, Pangolin |
+| Maintenance access (the Motica team) | **Tailscale** for the pilot and the first customers, decided by the owner on 2026-12-05. Why: no ports opened, no server of our own to run. Reviewable: Headscale (self-hosted control server) later. Opt-in in the installer (`--tailscale`). Customers never install anything | WireGuard to a server of ours (kept for later), NetBird, Pangolin |
+| Customer access (by browser) | **Cloudflare Tunnel**, one subdomain per customer (e.g. `customer.motica.es`), decided by the owner on 2026-12-05 for the pilot. Why: no ports opened, no server of our own, nothing for the customer to install. Cost: Cloudflare terminates TLS, so it can see the customer's Home Assistant traffic. Reviewable: own VPS with WireGuard and SNI passthrough (TLS ends in the home) once that matters. Opt-in in the installer (`--cloudflare-tunnel-token-file`, `--public-hostname`) | Tailscale for customers (they would have to install it), Caddy on our server (needs the server) |
 | Monitoring | Central, with metrics: VictoriaMetrics + Grafana + alerts | Heartbeat only; external service |
 | Customer specifics | Database on the central server with version history, plus encrypted backups of the state | One repo per customer; backups only |
 | Shared base | In this repo, versioned | — |
@@ -102,9 +103,16 @@ Why the decisions of 2026-12-05 changed:
   owner chose uses a network coordinator, and a network coordinator is independent of the mini PC:
   it can sit in the middle of the house, and replacing a dead mini PC does not touch the Zigbee
   radio. USB stays supported because it is cheaper and needs no extra cabling.
-- **Remote access** (was "WireGuard to a central server of ours"). The owner has not decided between
-  plain WireGuard to our server and Tailscale with a self-hosted Headscale. The rest of this spec
-  still describes the WireGuard option as the leading candidate.
+- **Remote access** (was "WireGuard to a central server of ours"). Reopened and decided on
+  2026-12-05, in two parts. The *team* reaches homes with Tailscale (SSH and the Home Assistant web
+  interface over the tailnet). The *customer* reaches their home from a browser through a
+  Cloudflare Tunnel on their own subdomain. Both only open outbound connections, need no server of
+  ours and no open port; the WireGuard + Caddy design stays documented below as the alternative.
+  The cost of Cloudflare is that it terminates TLS: it can read the traffic between the
+  customer's browser and Home Assistant. The alternative that avoids it is a VPS of ours that
+  forwards by SNI without decrypting (TLS ends in the home) through WireGuard tunnels opened by the
+  homes. The cost of Tailscale is a dependency on its coordination service (Headscale replaces it
+  if that stops being acceptable). The home works without either.
 - **Service user** (was `homeassistant`, then `motica`). The installer runs Home Assistant and
   Zigbee2MQTT under the same user, so it is named after the product. On the pilot box the owner
   created `motica` as the Debian admin login and wants that name on every customer box; the
@@ -138,9 +146,10 @@ flowchart LR
     z2m --- mq --- ha
   end
 
+  ts["Tailscale (team maintenance)"]
+  cf["Cloudflare Tunnel (customer subdomain)"]
+
   subgraph central["Central server (ours)"]
-    wg["WireGuard"]
-    caddy["Caddy (HTTPS)"]
     api["API + database"]
     vm["VictoriaMetrics + alerts"]
     graf["Grafana"]
@@ -152,27 +161,31 @@ flowchart LR
   away["Customer, away from home"]
   local["Customer, at home"]
 
-  home == "WireGuard tunnel, opened by the home" ==> wg
+  home == "outbound tunnel opened by the home" ==> ts
+  home == "outbound tunnel opened by the home" ==> cf
   ag --> api
   met --> vm
   bak --> store
   repo --> ag
-  us --> wg
-  away --> caddy --> ha
+  us --> ts
+  away --> cf
   local -. "local network, no Internet" .-> ha
   vm --> graf
 ```
 
-The tunnel and Caddy are drawn as WireGuard, the leading candidate; remote access is still open.
+For the pilot, remote access does not go through our own server: the team uses Tailscale and the
+customer a Cloudflare Tunnel, both opened outbound by the home. The central server keeps the
+database, metrics and backups. Later, our own VPS with WireGuard (and Caddy or an SNI proxy) can
+take the place of both; see [Remote access](#remote-access).
 
 Three pieces:
 
 - **The home.** An x86 mini PC running Debian. It carries Home Assistant, Zigbee2MQTT and Mosquitto
   as systemd services, plus a small agent that keeps it up to date, metrics collection and backups.
   It only opens outbound connections: the customer's router is never touched.
-- **The central server.** One for all homes. It terminates the tunnels, publishes the customers'
-  URLs, stores each home's specifics, receives metrics and backups, and alerts when something is
-  wrong.
+- **The central server.** One for all homes. It stores each home's specifics, receives metrics and
+  backups, and alerts when something is wrong. In the pilot it does not terminate tunnels; with an
+  own VPS later it would also terminate the WireGuard tunnels and publish the customers' URLs.
 - **This repo.** The shared base, the home installer and the central server installer.
 
 ## Install and reinstall
@@ -271,15 +284,42 @@ mini PC without asking anything. Steps marked *(phase N)* do not exist yet:
    - Configures the nftables firewall: inbound traffic is dropped except SSH (22) and Home Assistant
      (8123) from the local network (private IPv4 ranges, IPv6 ULA and link-local), mDNS and SSDP
      discovery replies, ICMP and DHCPv6. Outbound traffic is open: the home only opens connections.
-     Remote access does not need an inbound port either, because the home opens the tunnel.
+     Remote access does not need an inbound port either, because the home opens the tunnels; the
+     only addition is opt-in: with `--tailscale`, `tailscale0` accepts SSH and Home Assistant and
+     UDP 41641 is open so Tailscale peers can connect directly (it also works without).
 3. **Enrollment redemption** *(phase 2)*. The mini PC redeems the enrollment code against the
    central API over HTTPS and receives only what belongs to that home: remote access configuration
    and keys, the `restic` backup key and endpoint, and the manifest. The code is invalidated
    immediately. If it fails, a new code is generated and the step is retried; enrollment is
    idempotent on the central server.
-4. **Remote access tunnel** *(phase 2, technology still open)*. Brings up the tunnel as a systemd
-   service and checks it against the central server. From then on the mini PC is reachable through
-   the tunnel even if something fails later, and `customer.<domain>` is routed by Caddy.
+4. **Remote access** (opt-in; a home with neither option is local only).
+   - `--tailscale` (maintenance access): installs the pinned Tailscale from the official apt
+     repository `pkgs.tailscale.com` (signing key checked against a pinned fingerprint, package
+     version pinned in `versions.yml`), enables `tailscaled`, and logs the node in. With
+     `--tailscale-authkey-file` the auth key is uploaded over ssh's stdin (never a command line),
+     used once and deleted; without it the installer prints a login URL, waits a bounded time
+     (180 s) and carries on, and re-running the same command completes the login. The Tailscale
+     hostname is the host name; Tailscale SSH, exit node, subnet routes and DNS changes
+     (`--accept-dns=false`) stay off. An already logged-in node is not authenticated again. The
+     installer ends by printing the Tailscale IP, the MagicDNS name and
+     `http://<name>:8123`. The firewall opens, on `tailscale0` only, SSH and Home Assistant, plus
+     UDP 41641 for direct connections.
+   - `--cloudflare-tunnel-token-file` (+ `--public-hostname`): installs the pinned `cloudflared` from
+     the official apt repository `pkg.cloudflare.com` (key fingerprint pinned, version in
+     `versions.yml`) and runs the remotely-managed tunnel as the systemd service
+     `motica-cloudflared`, under its own system account `cloudflared` (no login, no `sudo`, not
+     `motica-svc`). The token is uploaded over ssh's stdin, stored as a `0600 root` file in
+     `/etc/motica/secrets` and handed to the service with systemd `LoadCredential`, read by
+     `cloudflared --token-file`; it is never in a unit file, a command line or a log. The tunnel is
+     created in the Cloudflare dashboard (the installer only receives its token). cloudflared only
+     dials out, so no inbound port is opened. Home Assistant gets `use_x_forwarded_for` with
+     `trusted_proxies` limited to `127.0.0.1` and `::1`, `ip_ban_enabled` with
+     `login_attempts_threshold: 5`, and, with `--public-hostname`, `external_url: https://<fqdn>`
+     (`internal_url` is left to Home Assistant's own detection, because the LAN address comes from
+     DHCP). The Zigbee2MQTT frontend is never published.
+   - Both options are remembered in `/etc/motica/remote-access.env`, so later runs keep them.
+     Removing one is manual (stop and disable the unit, remove the package and its
+     `/etc/motica/remote-access.env` line); an installer option for it is not built yet.
 5. **Native automation stack.**
    - Configures **Mosquitto** as a systemd service, listening only on `127.0.0.1`, with local
      credentials generated per home.
@@ -380,21 +420,38 @@ Tailscale with a self-hosted Headscale. Nothing is implemented until it is decid
 describes the WireGuard option; the requirements (outbound only, homes isolated from each other,
 the home works without it) apply to either.
 
-- **Us.** Each home opens a WireGuard tunnel to the central server and keeps it alive. Through it
-  we reach SSH and the Home Assistant web interface. Homes cannot see each other: the central
-  server does not route traffic between them.
-- **The customer, away from home.** Caddy publishes `customer.<domain>` over HTTPS and forwards to
-  their Home Assistant through the tunnel. Identity is handled by Home Assistant, with a second
-  factor.
+- **Us (decided 2026-12-05, pilot).** Tailscale. Each home joins the team's tailnet; through it we
+  reach SSH and the Home Assistant web interface. Customers are not part of the tailnet and
+  install nothing. Tailscale SSH is off: the normal SSH rules apply (keys only, `motica`). Homes
+  must not see each other: the tailnet policy (ACLs) must only let the team's users reach the
+  homes, and no home reach another (to be written in the tailnet admin console; not verified by the
+  installer). Device keys expire by default after 180 days: disable key expiry for the homes, or
+  they drop off the tailnet. The tailnet itself is as sensitive as the central server: second
+  factor for every member. Reviewable: Headscale.
+- **The customer, away from home (decided 2026-12-05, pilot).** A browser on
+  `https://<customer>.<zone>`, through a Cloudflare Tunnel with one hostname per customer pointing
+  to `http://localhost:8123` on that home. Identity is handled by Home Assistant, which must have
+  MFA (TOTP) enabled for every exposed user; failed logins ban the IP. Cloudflare terminates TLS
+  and can read the traffic. The hostname must be directly under the zone (`customer.motica.es`):
+  Cloudflare's universal certificate covers `*.zone` but not deeper names such as
+  `customer.motica.vicioman.com`. Reviewable: own VPS, below.
+- **Alternative kept for later: own VPS with WireGuard and SNI passthrough.** Each home opens a
+  WireGuard tunnel to a VPS of ours; the VPS forwards TLS by SNI without decrypting, so
+  Cloudflare (or any provider) never sees the traffic and the certificate is issued in the home.
+  It needs the server (about 5 €/month), WireGuard keys per home, and replaces both Tailscale and
+  Cloudflare. Homes cannot see each other: the server does not route traffic between them. Not
+  built; to be reconsidered when customers or contracts require TLS to end in the home.
 - **The customer, at home.** They connect over the local network, straight to the mini PC. Nothing
   goes through the Internet.
-- **SSH.** Key only, no root login, only over the tunnel and the local network (enforced by the host
-  firewall), only for people listed in the repo. Today: keys only, no root login and local network
-  only are in place; the list of authorised people in the repo comes with phase 2.
+- **SSH.** Key only, no root login, only over the tailnet and the local network (enforced by the host
+  firewall: `tailscale0` and the private ranges), only for people listed in the repo. Today: keys
+  only, no root login and those two sources are in place; the list of authorised people in the repo
+  comes with phase 2.
 
 ## Monitoring
 
-- Each home sends metrics to the central server through the tunnel: server health (disk, memory,
+- Each home sends metrics to the central server over an authenticated outbound connection
+  (transport decided in phase 4): server health (disk, memory,
   temperature, services), Home Assistant and Zigbee health (devices down, batteries, last backup,
   installed version). If it loses connection, it buffers them and sends them when it is back.
 - The central server stores them in VictoriaMetrics labelled by customer and shows them in
@@ -481,6 +538,12 @@ installer never touches and that travels in the backups.
   Mosquitto listens on `127.0.0.1` with a password. The Zigbee2MQTT frontend, which can pair
   devices and change the network, listens on `127.0.0.1` with a token and is reached through an SSH
   tunnel; its onboarding page (no authentication) is disabled.
+- **Remote access secrets.** The Cloudflare Tunnel token (it lets whoever holds it run that
+  tunnel) lives root-only in the home and encrypted on the central server; Tailscale auth keys are
+  used once and deleted. Neither is ever a command-line argument. The Home Assistant behind the
+  tunnel is exposed to the Internet: MFA for its users, IP bans after 5 failed logins, and
+  `cloudflared` runs as its own unprivileged account with a hardened unit. A tunnel token leak is
+  fixed by rotating the tunnel in Cloudflare.
 - **Each home has its own keys** for the tunnel, the backups and Home Assistant. Losing a mini PC
   compromises that home and no other; its access is revoked on the central server.
 - **Personal data.** Entering a home remotely and storing its data in the cloud requires the
@@ -513,6 +576,9 @@ that needs it.
 | Porting the Node-RED logic to Home Assistant costs more than expected | Ported scenario by scenario, starting with the first ones offered to customers |
 | The central server goes down | The home keeps working; remote access and monitoring are lost until it is back. It is rebuilt with its own installer and backups |
 | What the customer changes from the interface collides with what is generated | Separate folders; still to be tried with real cases |
+| Cloudflare terminates TLS and can read the customer's Home Assistant traffic; the tunnel needs Cloudflare to be up | Accepted for the pilot and said in the customer contract; customer access is the only thing lost if Cloudflare is down. Own VPS with SNI passthrough is the planned way out |
+| Tailscale's coordination service is a dependency and a high-value target (it reaches every home) | MFA for every tailnet member, ACLs so homes cannot reach each other, no Tailscale SSH, key expiry disabled for homes; Headscale is the way out |
+| Home Assistant is on the public Internet behind the tunnel | MFA, IP bans after 5 failed logins, trusted proxy limited to localhost; consider Cloudflare Access |
 | Everything depends on one person | This repo and this spec must be enough for someone else to install a home |
 | The MQTT config entry is written into Home Assistant's private storage (`.storage/core.config_entries`, format 1.5), which can change between versions | The installer refuses to touch a newer format and fails loudly; `tests/phase1-debian.sh` checks that Home Assistant connects to Mosquitto before each version is pinned |
 | Home Assistant installs integration requirements from PyPI on first use, and the `homeassistant` package's dependencies are not hash-pinned | First start happens in the workshop, with Internet; MQTT requirements are pre-installed so it works offline. Hash-locking Home Assistant's dependencies is pending |
@@ -539,12 +605,13 @@ real hardware, Zigbee, and behaviour after several hours or after an update betw
 1. **Domain and provider** for the central server, and which country hosts it.
 2. **Debian installation**: unattended USB from the start, or Debian by hand plus one command while
    there are few homes?
-3. **Remote access**: plain WireGuard to a server of ours, or Tailscale with a self-hosted
-   Headscale? (Decided on 2026-11-28 as WireGuard, reopened by the owner on 2026-12-05.)
+3. **Remote access beyond the pilot**: when to move maintenance access from Tailscale to Headscale
+   and customer access from Cloudflare Tunnel to our own VPS with WireGuard and SNI passthrough
+   (so TLS ends in the home). Decided for the pilot on 2026-12-05: Tailscale and Cloudflare Tunnel.
 4. **Which sensor data goes up to the central server**, if any, and with what consent.
 5. **Database**: does the central one replace `motica-web`'s D1, or do they coexist?
-6. **Customer access from outside**: is the Home Assistant login with a second factor enough, or
-   do we want another barrier in front?
+6. **Customer access from outside**: with the Cloudflare Tunnel, Home Assistant's own login (with
+   mandatory MFA) is the only barrier. Is that enough, or do we add Cloudflare Access in front?
 7. **Alerts**: which channel they reach and who responds.
 8. **Update cadence** and how long a version stays in the test home.
 9. **Out of the first version**: voice, cameras, Matter, solar. Is any of them essential for the
@@ -558,7 +625,7 @@ real hardware, Zigbee, and behaviour after several hours or after an update betw
 |---|---|---|
 | 0 | This spec and the Home Assistant Core on Debian test | Reviewed by the partners |
 | 1 | Minimal home: installer that leaves Home Assistant, Zigbee2MQTT and Mosquitto on a clean Debian, wired together, with SSH hardening and a host firewall | Clean-Debian container test (`tests/phase1-debian.sh`) passes: installer guards, install, idempotent second run through `provision.sh` over SSH as a non-root sudo user, verified downloads, SSH keys only, firewall loaded, Mosquitto auth, Home Assistant connected to Mosquitto with 0 errors, Zigbee2MQTT settings and exit without a coordinator, valid units, loud failure on a broken configuration. Still to validate on the pilot mini PC (BMAX B6 Plus): services under `systemd` as PID 1, restart backoff, firewall seen from the LAN, a real network coordinator pairing devices |
-| 2 | Minimal central server: WireGuard, Caddy and enrollment of one home | We reach the test home over SSH and web from outside |
+| 2 | Remote access and enrollment of one home: Tailscale for the team and Cloudflare Tunnel for the customer (installer options already built); minimal central server for enrollment | We reach the test home over SSH and web from outside, and the customer's browser reaches it on its subdomain |
 | 3 | Backups and restore | The test home is wiped and comes back identical with the same command |
 | 4 | Central monitoring | Turning off the test home raises an alert |
 | 5 | Manifest, generator and first ported scenarios | The test home runs a catalog scenario defined only in its manifest |
