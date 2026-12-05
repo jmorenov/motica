@@ -4,49 +4,86 @@ A Home Assistant tailored to each customer, on a mini PC installed in their home
 one-button install and reinstall, remote access and monitoring from our own central server, and
 each home's specifics stored in the cloud.
 
-The repo has **phase 1** in place (pinned versions and the local home installer for Home Assistant
-Core, Zigbee2MQTT and Mosquitto without Docker). Central server, backups, monitoring and manifests
-come in later phases.
+The repo has **phase 1** in place: pinned and verified versions, and the local home installer for
+Home Assistant Core, Zigbee2MQTT and Mosquitto without Docker, wired together, with SSH hardening
+and a host firewall. Central server, remote access, backups, monitoring and manifests come in later
+phases.
 
 - [docs/SPEC.md](docs/SPEC.md): what we build, decisions taken, architecture, risks, open questions
   and phases.
-- [versions.yml](versions.yml): pinned software versions tested together on Debian 13.
+- [versions.yml](versions.yml): pinned software versions and checksums, tested together on
+  Debian 13.
 - [installer/install-home.sh](installer/install-home.sh): idempotent on-host installer for Debian 13.
 - [installer/provision.sh](installer/provision.sh): workshop SSH wrapper that uploads `versions.yml`
-  and `installer/install-home.sh` and runs the install on a target mini PC.
+  and `installer/install-home.sh` and runs the install on a target mini PC as a sudo user.
 - [installer/flash-usb.sh](installer/flash-usb.sh): helper to write a Debian ISO onto an external
   USB stick on macOS or Linux (refuses internal/non-USB disks).
-- [tests/phase1-debian.sh](tests/phase1-debian.sh): Phase 1 smoke test on a clean Debian 13
-  container.
-- [tests/ha-core-debian.sh](tests/ha-core-debian.sh): Phase 0 smoke test for Home Assistant Core on
-  clean Debian.
+- [.githooks/pre-commit](.githooks/pre-commit): blocks commits that contain secrets or email
+  addresses.
+- [tests/](tests/): container and local tests, described below.
 - [AGENTS.md](AGENTS.md): rules for working in this repo. Everything here is written in English.
+
+After cloning, enable the secret filter once:
+
+```bash
+git config core.hooksPath .githooks
+```
 
 ## Running the tests
 
 In a throwaway container (Docker is only used here, to get a clean Debian; there is no Docker in
-the homes):
+the homes). `NET_ADMIN` lets the installer load its firewall inside the container:
 
 ```bash
-docker run --rm --platform linux/amd64 -v "$PWD:/repo:ro" debian:13 bash /repo/tests/phase1-debian.sh
+docker run --rm --platform linux/amd64 --cap-add NET_ADMIN -v "$PWD:/repo:ro" debian:13 \
+  bash /repo/tests/phase1-debian.sh
 ```
 
-`tests/phase1-debian.sh` runs `installer/install-home.sh` twice (verifying idempotency), checks
-Mosquitto authenticated publish (and anonymous rejection), verifies the Zigbee2MQTT build, and
-starts Home Assistant Core on `:8123` with 0 `ERROR` lines in the log. It does **not** cover
-`systemd` PID 1 unit execution, the SSH transport in `installer/provision.sh`, or a physical Zigbee
-coordinator.
+`tests/phase1-debian.sh` checks, on a clean Debian 13:
+
+- The installer refuses to run without an admin user that has an SSH key and `sudo`, with root as
+  admin, or with an invalid coordinator or channel.
+- A first run of `installer/install-home.sh`, then a second run through `installer/provision.sh`
+  over SSH as a non-root sudo user, which must leave secrets, generated configuration, the
+  coordinator and the Home Assistant MQTT entry unchanged.
+- uv, Node.js, pnpm and Zigbee2MQTT match `versions.yml` (downloads are SHA-256 or commit verified).
+- sshd offers public keys only and refuses root; the nftables firewall drops inbound traffic except
+  SSH and Home Assistant, and does not open the Zigbee2MQTT frontend.
+- Mosquitto rejects anonymous clients and accepts the generated credentials.
+- Zigbee2MQTT applies the installer settings (coordinator, frontend on `127.0.0.1` with a token) and
+  exits on its own when the coordinator is unreachable, so systemd can retry with backoff.
+- Home Assistant answers on `:8123` with 0 `ERROR` lines and connects to Mosquitto by itself (its
+  MQTT birth message arrives).
+- The systemd units pass `systemd-analyze verify` and have growing restart delays with no start
+  limit.
+- A broken Home Assistant configuration makes the installer fail with the checker's output; a later
+  run does not rewrite the MQTT entry Home Assistant already uses.
+
+It does **not** cover: services running under `systemd` as PID 1 (the container has no systemd, so
+units are written and verified but not started, and restart backoff is not exercised), the
+firewall seen from another machine on the LAN, a physical Zigbee coordinator (network or USB) and
+pairing, or real mini PC hardware.
+
+The secret filter test needs only bash and git:
+
+```bash
+bash tests/secret-filter.sh
+```
 
 The Phase 0 Home Assistant-only test can still be run directly:
 
 ```bash
-docker run --rm --platform linux/amd64 -v "$PWD/tests:/tests:ro" debian:13 bash /tests/ha-core-debian.sh
+docker run --rm --platform linux/amd64 -v "$PWD:/repo:ro" debian:13 bash /repo/tests/ha-core-debian.sh
 ```
 
 To try a specific Home Assistant or Python version before pinning it, pass `-e HA_VERSION=2026.11.3`
 (and `-e PYTHON_VERSION=3.14`) to `docker run`.
 
 ## Provisioning a Debian 13 mini PC (Phase 1)
+
+The pilot hardware is a BMAX B6 Plus mini PC with a network Zigbee coordinator (SMLIGHT SLZB-06M or
+Sonoff Dongle Max, EFR32, `ember` driver, reachable at `tcp://<ip>:6638`). A USB coordinator works
+too.
 
 1. Flash the Debian 13 `amd64` `netinst` ISO onto a USB stick (verified on macOS with `--dry-run`
    against an external USB stick; actual `dd` writes require running interactively with `sudo`):
@@ -55,9 +92,42 @@ To try a specific Home Assistant or Python version before pinning it, pass `-e H
 ./installer/flash-usb.sh --iso ~/Downloads/debian-13.8.0-amd64-netinst.iso --device disk4
 ```
 
-2. From your workshop computer against a fresh Debian 13 mini PC reachable over SSH:
+2. Install Debian on the mini PC. Leave the root password empty, so the user you create gets
+   `sudo`, and select the "SSH server" task. In the BIOS, set "Restore on AC Power Loss" to
+   "Power On".
+
+3. Give the coordinator a fixed address (DHCP reservation) and copy your SSH key to the admin user.
+   The installer disables SSH password login and root login, and refuses to run if this key is
+   missing:
 
 ```bash
-./installer/provision.sh --host <mini-pc-ip> --user <ssh-user> \
-  --zigbee-port tcp://<dongle-ip>:6638 --zigbee-channel 20
+ssh-copy-id <admin-user>@<mini-pc-ip>
+```
+
+4. From your workshop computer, provision the mini PC (it logs in as the admin user and runs the
+   installer with `sudo`; you may be asked for the admin password):
+
+```bash
+# Network coordinator (pilot)
+./installer/provision.sh --host <mini-pc-ip> --user <admin-user> \
+  --zigbee-port tcp://<coordinator-ip>:6638 --zigbee-channel 20
+
+# USB coordinator
+./installer/provision.sh --host <mini-pc-ip> --user <admin-user> \
+  --zigbee-port /dev/serial/by-id/<coordinator-id>
+```
+
+The coordinator is remembered: later runs can omit `--zigbee-port`. The channel is only used when the
+Zigbee network is first created. Without a coordinator, Zigbee2MQTT is installed but not started.
+When a coordinator is configured, the installer waits until Zigbee2MQTT reports `online` and fails
+if it does not.
+
+Home Assistant is then at `http://<mini-pc-ip>:8123`, already connected to the local Mosquitto
+broker. The Zigbee2MQTT frontend only listens on the mini PC itself; open it through an SSH tunnel
+and log in with the token stored on the mini PC:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 <admin-user>@<mini-pc-ip>
+sudo cat /etc/motica/secrets/zigbee2mqtt-frontend-token   # in that SSH session
+# then browse to http://localhost:8080
 ```

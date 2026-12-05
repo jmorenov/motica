@@ -1,9 +1,16 @@
 # Pinned component versions for Motica home servers.
 # Every repo revision is a set tested together on clean Debian.
+# The installer refuses any download whose checksum or commit does not match this file.
 
 debian: "13"
-python: "3.14.10"
+python: "3.14.10"            # downloaded by uv, which verifies its own SHA-256 list
+uv: "0.13.13"
+uv_sha256: "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"   # uv-x86_64-unknown-linux-gnu.tar.gz
 homeassistant: "2026.11.3"
 nodejs: "24.23.0"
+nodejs_sha256: "2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369"   # node-v24.23.0-linux-x64.tar.xz
+pnpm: "11.26.0"              # must match "packageManager" in Zigbee2MQTT's package.json
+pnpm_sha256: "c332207e738f84b7ccf95d5f21f6fdf10b0dc5b133f0a349834a26fd17abacd8"     # pnpm-11.26.0.tgz from registry.npmjs.org
 zigbee2mqtt: "2.14.4"
+zigbee2mqtt_commit: "11eb3b11ecf942e1668ffefa250dc039734e30c6"   # commit of tag 2.14.4
 mosquitto: "debian"
