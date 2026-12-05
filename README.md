@@ -50,6 +50,9 @@ docker run --rm --platform linux/amd64 --cap-add NET_ADMIN -v "$PWD:/repo:ro" de
 - A first run of `installer/install-home.sh`, then a second run through `installer/provision.sh`
   over SSH as the admin login `motica` (the default), which must leave secrets, generated
   configuration, the coordinator and the Home Assistant MQTT entry unchanged.
+- `provision.sh` under macOS conditions: a `$TMPDIR` longer than the socket path limit, `bsdtar` (macOS
+  metadata left out of the upload), a non-default `--ssh-key` / `MOTICA_SSH_OPTS`, and ssh's own error shown
+  (without blaming the key) when the connection is refused.
 - `motica-svc` has a system UID, no login shell and no `sudo`, runs both units and owns the service
   files; the admin `motica` owns none of them, and Node.js is owned by root.
 - uv, Node.js, pnpm and Zigbee2MQTT match `versions.yml` (downloads are SHA-256 or commit verified).
@@ -122,6 +125,18 @@ ssh-copy-id motica@<mini-pc-ip>
 ./installer/provision.sh --host <mini-pc-ip> \
   --zigbee-port /dev/serial/by-id/<coordinator-id>
 ```
+
+If your SSH key is not the default one (for example `~/.ssh/id_work`), pass it with `--ssh-key`, or
+give any other ssh options through `MOTICA_SSH_OPTS`:
+
+```bash
+./installer/provision.sh --host <mini-pc-ip> --ssh-key ~/.ssh/id_work --zigbee-port tcp://<coordinator-ip>:6638
+MOTICA_SSH_OPTS="-o IdentityFile=~/.ssh/id_work -o IdentitiesOnly=yes" ./installer/provision.sh --host <mini-pc-ip>
+```
+
+`provision.sh` works from macOS and Linux: it keeps its SSH control socket under `/tmp` (macOS's
+`$TMPDIR` is too long for it), leaves macOS extended attributes out of the upload, and prints ssh's own
+error when the connection fails. `ssh-copy-id` is only suggested when the server refuses the key.
 
 Home Assistant and Zigbee2MQTT run as `motica-svc`, a system account without login or `sudo` that
 the installer creates; never use it as the admin user. A box provisioned by an earlier installer,

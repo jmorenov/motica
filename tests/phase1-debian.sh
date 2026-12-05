@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Smoke test for Phase 1 on a clean Debian 13 container. It covers:
+#   - provision.sh under macOS conditions (long TMPDIR, bsdtar, non-default key) and honest SSH errors
 #   - installer guards: no admin SSH key, root as admin, admin = service user, a login account
 #     named like the service user, invalid coordinator
 #   - service user motica-svc (system account, no login) separate from the admin login "motica"
@@ -135,8 +136,39 @@ step "Second run through provision.sh over SSH as '$ADMIN' (idempotency)"
 /usr/sbin/sshd
 expect_failure "provision.sh as root" "Refusing to provision as root" \
   bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 --user root
+expect_failure "missing --ssh-key file" "SSH key not found" \
+  bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 --ssh-key /nonexistent/key
+out="$(bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 --ssh-port 2 </dev/null 2>&1 || true)"
+printf '%s\n' "$out" | grep -q 'Connection refused' || fail "provision.sh hid the ssh output on a connection failure: $out"
+printf '%s\n' "$out" | grep -q 'not necessarily a key problem' || fail "No neutral message for a non-key SSH failure"
+! printf '%s\n' "$out" | grep -q 'ssh-copy-id' || fail "provision.sh blamed the key for a refused connection"
+echo "OK: a refused connection shows the ssh output and does not blame the key"
+
+# macOS conditions: a $TMPDIR far over the 104-byte socket path limit, bsdtar, and a key that is not
+# ssh's default (IdentitiesOnly with -i).
+long_tmp=/tmp/$(printf 'very-long-macos-style-temporary-directory-%.0s' {1..4})
+mkdir -p "$long_tmp"
+cp /root/.ssh/id_ed25519 /root/.ssh/id_founder
+cp /root/.ssh/id_ed25519.pub /root/.ssh/id_founder.pub
+fake_bin=/tmp/fake-bsdtar-bin
+mkdir -p "$fake_bin"
+cat >"$fake_bin/tar" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then echo "bsdtar 3.5.3 - libarchive 3.5.3"; exit 0; fi
+printf 'COPYFILE_DISABLE=%s %s\n' "${COPYFILE_DISABLE:-}" "$*" >>/tmp/fake-bsdtar.log
+exec /usr/bin/tar "$@"
+EOF
+chmod +x "$fake_bin/tar"
+rm -f /tmp/fake-bsdtar.log
 # No --user: "motica" is the default admin login.
-bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 </dev/null 2>&1 | tee /tmp/second-run.log
+TMPDIR="$long_tmp" PATH="$fake_bin:$PATH" \
+  bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 --ssh-key /root/.ssh/id_founder </dev/null 2>&1 | tee /tmp/second-run.log
+grep -q 'COPYFILE_DISABLE=1 .*--no-xattrs' /tmp/fake-bsdtar.log || { cat /tmp/fake-bsdtar.log; fail "provision.sh did not strip macOS metadata with bsdtar"; }
+! compgen -G '/tmp/motica-ssh.*' >/dev/null || fail "provision.sh left its SSH control directory behind"
+out="$(MOTICA_SSH_OPTS="-o IdentityFile=/root/.ssh/id_founder -o IdentitiesOnly=yes" \
+  bash "$REPO_DIR/installer/provision.sh" --host 127.0.0.1 --zigbee-channel 20 </dev/null 2>&1 | grep -c 'Provisioning of 127.0.0.1 finished')"
+[ "$out" = 1 ] || fail "MOTICA_SSH_OPTS was not honoured"
+echo "OK: long TMPDIR, bsdtar and a non-default key all work"
 grep -q "Provisioning of 127.0.0.1 finished" /tmp/second-run.log || fail "provision.sh did not finish"
 grep -q "Admin access kept for '$ADMIN'" /tmp/second-run.log || fail "provision.sh did not run as $ADMIN"
 ! grep -q "Moving their files" /tmp/second-run.log || fail "Second run migrated again"

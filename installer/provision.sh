@@ -14,6 +14,7 @@ SSH_PORT="22"
 ZIGBEE_PORT=""
 ZIGBEE_ADAPTER=""
 ZIGBEE_CHANNEL=""
+SSH_KEY=""
 
 usage() {
   cat <<'EOF'
@@ -25,10 +26,14 @@ Options:
                            (default: motica, the standard admin login on customer boxes; root is
                            refused because the installer disables root login)
   --ssh-port <port>        SSH port (default: 22)
+  --ssh-key <path>         SSH private key to use (default: whatever ssh picks, e.g. ~/.ssh/id_ed25519)
   --zigbee-port <port>     Coordinator: tcp://<ip>:6638 (network) or /dev/serial/by-id/<id> (USB)
   --zigbee-adapter <name>  Zigbee2MQTT adapter driver (default on the target: ember)
   --zigbee-channel <num>   Zigbee channel 11-26, used only when the network is created (default: 20)
   -h, --help               Show this help
+
+Extra ssh options can be passed in the MOTICA_SSH_OPTS environment variable (split on spaces), e.g.
+  MOTICA_SSH_OPTS="-o IdentityFile=~/.ssh/id_work -o IdentitiesOnly=yes"
 
 Before the first run, copy your key to the target: ssh-copy-id motica@<host>
 EOF
@@ -58,6 +63,11 @@ while [ "$#" -gt 0 ]; do
     --ssh-port)
       [ "$#" -ge 2 ] || die "--ssh-port requires a value"
       SSH_PORT="$2"
+      shift 2
+      ;;
+    --ssh-key)
+      [ "$#" -ge 2 ] || die "--ssh-key requires a value"
+      SSH_KEY="$2"
       shift 2
       ;;
     --zigbee-port)
@@ -96,7 +106,9 @@ REMOTE_ARGS=(--admin-user "$SSH_USER")
 [ -z "$ZIGBEE_ADAPTER" ] || REMOTE_ARGS+=(--zigbee-adapter "$ZIGBEE_ADAPTER")
 [ -z "$ZIGBEE_CHANNEL" ] || REMOTE_ARGS+=(--zigbee-channel "$ZIGBEE_CHANNEL")
 
-CONTROL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/motica-ssh.XXXXXX")"
+# Always under /tmp, never $TMPDIR: on macOS that is /var/folders/.../T/ and a control socket path
+# over about 100 bytes makes ssh fail ("ControlPath too long").
+CONTROL_DIR="$(mktemp -d /tmp/motica-ssh.XXXXXX)"
 TARGET="${SSH_USER}@${TARGET_HOST}"
 SSH_OPTS=(
   -p "$SSH_PORT"
@@ -104,24 +116,54 @@ SSH_OPTS=(
   -o "ControlPath=$CONTROL_DIR/%C"
   -o ControlPersist=600
 )
-
 cleanup() {
   ssh "${SSH_OPTS[@]}" -O exit "$TARGET" >/dev/null 2>&1 || true
   rm -rf "$CONTROL_DIR"
 }
 trap cleanup EXIT
 
+if [ -n "$SSH_KEY" ]; then
+  SSH_KEY="${SSH_KEY/#\~/$HOME}"
+  [ -r "$SSH_KEY" ] || die "SSH key not found or not readable: $SSH_KEY"
+  SSH_OPTS+=(-i "$SSH_KEY" -o IdentitiesOnly=yes)
+fi
+if [ -n "${MOTICA_SSH_OPTS:-}" ]; then
+  # Intentional word splitting: the variable holds ssh options separated by spaces.
+  # shellcheck disable=SC2206
+  SSH_OPTS+=($MOTICA_SSH_OPTS)
+fi
+
+# macOS ships bsdtar, which stores extended attributes (LIBARCHIVE.xattr.com.apple.provenance,
+# AppleDouble files) that GNU tar on Debian warns about. Leave them out; GNU tar has none to leave out.
+# (${array[@]+...} below keeps an empty array legal under set -u on macOS's bash 3.2.)
+TAR_OPTS=()
+export COPYFILE_DISABLE=1
+if tar --version 2>/dev/null | grep -qi bsdtar; then
+  if tar --no-mac-metadata -cf /dev/null -T /dev/null 2>/dev/null; then
+    TAR_OPTS+=(--no-mac-metadata)
+  fi
+  if tar --no-xattrs -cf /dev/null -T /dev/null 2>/dev/null; then
+    TAR_OPTS+=(--no-xattrs)
+  fi
+fi
+
+
 # The installer turns off password login, so the key must already work before it runs.
 log "Checking key-based SSH login to ${TARGET}..."
-ssh "${SSH_OPTS[@]}" -o BatchMode=yes "$TARGET" true \
-  || die "Key-based SSH login to ${TARGET} failed. Run: ssh-copy-id -p ${SSH_PORT} ${TARGET}"
+if ! ssh_out="$(ssh "${SSH_OPTS[@]}" -o BatchMode=yes "$TARGET" true 2>&1)"; then
+  printf '%s\n' "$ssh_out" >&2
+  if printf '%s\n' "$ssh_out" | grep -q 'Permission denied'; then
+    die "SSH login to ${TARGET} was refused (output above). If your key is not installed yet, run: ssh-copy-id -p ${SSH_PORT} ${TARGET}; for a non-default key, use --ssh-key <path>."
+  fi
+  die "SSH connection to ${TARGET} failed (ssh output above); this is not necessarily a key problem."
+fi
 
 REMOTE_DIR="$(ssh "${SSH_OPTS[@]}" "$TARGET" 'mktemp -d /tmp/motica-install.XXXXXX')"
 [ -n "$REMOTE_DIR" ] || die "Could not create a working directory on ${TARGET_HOST}."
 
 log "Uploading installer to ${TARGET_HOST}:${REMOTE_DIR}..."
 # shellcheck disable=SC2029  # remote paths are quoted locally on purpose
-tar -czf - -C "$REPO_ROOT" versions.yml installer/install-home.sh | \
+tar ${TAR_OPTS[@]+"${TAR_OPTS[@]}"} -czf - -C "$REPO_ROOT" versions.yml installer/install-home.sh | \
   ssh "${SSH_OPTS[@]}" "$TARGET" "tar -xzf - -C $(printf '%q' "$REMOTE_DIR")"
 
 REMOTE_CMD="sudo bash $(printf '%q' "$REMOTE_DIR/installer/install-home.sh") --versions $(printf '%q' "$REMOTE_DIR/versions.yml") $(printf '%q ' "${REMOTE_ARGS[@]}")
