@@ -8,9 +8,15 @@ A Home Assistant tailored to each customer, running on a mini PC installed in th
 base, one-button install and reinstall, remote access and monitoring from our own central server,
 and each home's specifics stored in the cloud.
 
-The repo is in **phase 0**: the spec and a test of its riskiest assumption. Read
-[`docs/SPEC.md`](docs/SPEC.md) before changing anything; it holds the decisions, the architecture,
-the open questions and the phases.
+The repo is in **phase 1**: the spec, pinned versions, and an idempotent installer that leaves
+Home Assistant Core, Zigbee2MQTT and Mosquitto on a clean Debian 13, wired together, with SSH
+hardening and a host firewall. The central server, remote access, backups, monitoring and manifests
+come in later phases. Read [`docs/SPEC.md`](docs/SPEC.md) before changing anything; it holds the
+decisions, the architecture, the open questions and the phases.
+
+Settled: Debian 13 + Home Assistant Core (not Home Assistant OS), Zigbee2MQTT + Mosquitto, network
+or USB Zigbee coordinator. **Open: remote access** (WireGuard vs Tailscale/Headscale); do not
+implement it until the spec says it is decided.
 
 ## Language: everything in English
 
@@ -36,16 +42,45 @@ If you find Spanish anywhere else, translate it as part of your change.
   server to keep lights, climate and local notifications working.
 - **No Docker in the homes.** Docker is used only in `tests/`, to get a clean Debian.
 - **No secrets in the repository.** They live encrypted on the central server. Do not commit
-  tokens, keys, passwords or customer email addresses.
-- **No hard-coded customer values.** Domains, IP addresses and names come from the manifest.
+  tokens, keys, passwords or customer email addresses. Enable the hook that checks this once per
+  clone: `git config core.hooksPath .githooks`.
+- **No hard-coded customer values.** Domains, IP addresses and names come from the manifest (today:
+  from installer arguments such as `--zigbee-port`).
 - **A decision in the spec is a decision.** To change one, change `docs/SPEC.md` in the same
   commit and say why.
 - **Only tested code.** State in the spec or the README what a test does not cover.
+- **Pinned and verified downloads.** Every piece the installer fetches is pinned in
+  `versions.yml` with its SHA-256 or commit. No `curl | sh`, no unpinned versions.
+- **The installer is idempotent.** Running it again converges without regenerating secrets, without
+  touching the Zigbee network and without restarting services whose configuration did not change.
+- **Fail loudly.** A failing step stops the installer with a message that says what failed and
+  what to do; never exit silently.
+- **Nothing listens on the network without authentication.** Inbound ports are closed by the
+  firewall except SSH (keys only) and Home Assistant from the local network.
 
 ## Where things are
 
 | Looking for | Go to |
 |---|---|
 | What we build, decisions, architecture, risks, open questions, phases | [`docs/SPEC.md`](docs/SPEC.md) |
-| How to run the tests | [`README.md`](README.md) |
-| Home Assistant Core on a clean Debian, without Docker | [`tests/ha-core-debian.sh`](tests/ha-core-debian.sh) |
+| How to run the tests and provision a mini PC | [`README.md`](README.md) |
+| Pinned versions and checksums of every piece | [`versions.yml`](versions.yml) |
+| The on-host installer (Debian 13, idempotent) | [`installer/install-home.sh`](installer/install-home.sh) |
+| The workshop entrypoint (SSH as a sudo user, never root) | [`installer/provision.sh`](installer/provision.sh) |
+| Writing the Debian ISO to a USB stick | [`installer/flash-usb.sh`](installer/flash-usb.sh) |
+| Commit hook that blocks secrets | [`.githooks/pre-commit`](.githooks/pre-commit) |
+| Phase 1 test on a clean Debian container | [`tests/phase1-debian.sh`](tests/phase1-debian.sh) |
+| Secret filter test (no Docker) | [`tests/secret-filter.sh`](tests/secret-filter.sh) |
+| Home Assistant Core on a clean Debian, without Docker (try a version before pinning it) | [`tests/ha-core-debian.sh`](tests/ha-core-debian.sh) |
+
+## On the mini PC
+
+| What | Where |
+|---|---|
+| Service user for Home Assistant and Zigbee2MQTT | `motica` |
+| Programs (versioned directories + `current` symlinks) | `/opt/motica/{homeassistant,node,zigbee2mqtt}` |
+| Data (Home Assistant config, Zigbee2MQTT database) | `/var/lib/motica/{homeassistant,zigbee2mqtt}` |
+| Coordinator chosen for the home | `/etc/motica/coordinator.env` |
+| Generated secrets (root and `motica` only) | `/etc/motica/secrets/` |
+| systemd units | `motica-homeassistant.service`, `motica-zigbee2mqtt.service`, `mosquitto.service` |
+| Firewall and SSH hardening | `/etc/nftables.conf`, `/etc/ssh/sshd_config.d/10-motica.conf` |
