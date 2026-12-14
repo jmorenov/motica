@@ -632,3 +632,12 @@ real hardware, Zigbee, and behaviour after several hours or after an update betw
 | 5 | Manifest, generator and first ported scenarios | The test home runs a catalog scenario defined only in its manifest |
 | 6 | Ring-based updates with rollback | A broken version rolls back by itself in the test home |
 | 7 | Integration with `motica-web` | The configurator writes the manifest |
+
+## Future work
+
+- **Matter server through the installer: pending.** The installer does not yet install the Matter
+  server (matter.js server, `ws://localhost:5580/ws`, data in `/var/lib/matter-server`), which Home
+  Assistant Core's Matter integration uses. The firewall already allows Matter's UDP 5540 from the
+  LAN, and port 5580 stays closed. Open decision: install it natively with Node.js, like
+  Zigbee2MQTT, or revisit the "No Docker in the homes" rule. Javier's home currently runs it
+  manually in Docker as an exception.
