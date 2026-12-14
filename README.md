@@ -65,7 +65,8 @@ docker run --rm --platform linux/amd64 --cap-add NET_ADMIN -v "$PWD:/repo:ro" de
   files; the admin `motica` owns none of them, and Node.js is owned by root.
 - uv, Node.js, pnpm and Zigbee2MQTT match `versions.yml` (downloads are SHA-256 or commit verified).
 - sshd offers public keys only and refuses root; the nftables firewall drops inbound traffic except
-  SSH and Home Assistant, and does not open the Zigbee2MQTT frontend.
+  SSH, Home Assistant, Matter (UDP 5540) and LAN discovery (mDNS/SSDP), and does not open the
+  Zigbee2MQTT frontend or Matter server WebSocket (5580).
 - Mosquitto rejects anonymous clients and accepts the generated credentials.
 - Zigbee2MQTT applies the installer settings (coordinator, frontend on `127.0.0.1` with a token) and
   exits on its own when the coordinator is unreachable, so systemd can retry with backoff.

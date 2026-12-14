@@ -281,9 +281,10 @@ mini PC without asking anything. Steps marked *(phase N)* do not exist yet:
      manifest)*.
    - Sets the OS and Home Assistant timezone from the manifest (for example `Europe/Madrid`)
      *(phase 5)*.
-   - Configures the nftables firewall: inbound traffic is dropped except SSH (22) and Home Assistant
-     (8123) from the local network (private IPv4 ranges, IPv6 ULA and link-local), mDNS and SSDP
-     discovery replies, ICMP and DHCPv6. Outbound traffic is open: the home only opens connections.
+   - Configures the nftables firewall: inbound traffic is dropped except SSH (22), Home Assistant
+     (8123) and Matter (UDP 5540) from the local network (private IPv4 ranges, IPv6 ULA and
+     link-local), mDNS and SSDP discovery replies, ICMP and DHCPv6. Outbound traffic is open: the
+     home only opens connections.
      Remote access does not need an inbound port either, because the home opens the tunnels; the
      only addition is opt-in: with `--tailscale`, `tailscale0` accepts SSH and Home Assistant and
      UDP 41641 is open so Tailscale peers can connect directly (it also works without).

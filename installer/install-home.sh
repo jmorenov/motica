@@ -538,7 +538,7 @@ configure_firewall() {
   ruleset="$(cat <<'EOF'
 #!/usr/sbin/nft -f
 # Managed by Motica install-home.sh; local changes are overwritten.
-# Inbound: only SSH and Home Assistant from the local network, plus mDNS/SSDP discovery replies.
+# Inbound: only SSH, Home Assistant and Matter from the local network, plus mDNS/SSDP discovery replies.
 # Outbound is open: the home only opens connections (coordinator, updates, central server).
 
 __RESET_RULES__
@@ -562,6 +562,8 @@ table inet motica {
     ip6 saddr $LAN6 tcp dport { 22, 8123 } accept comment "SSH and Home Assistant from the LAN"
     ip saddr $LAN4 udp dport 5353 accept comment "mDNS"
     ip6 saddr $LAN6 udp dport 5353 accept comment "mDNS"
+    ip saddr $LAN4 udp dport 5540 accept comment "Matter from the LAN"
+    ip6 saddr $LAN6 udp dport 5540 accept comment "Matter from the LAN"
     ip saddr $LAN4 udp sport 1900 accept comment "SSDP discovery replies"
     ip6 saddr $LAN6 udp sport 1900 accept comment "SSDP discovery replies"
 __TAILSCALE_RULES__
